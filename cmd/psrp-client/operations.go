@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -224,6 +225,7 @@ func (o *options) subscribeEvents(ctx context.Context, psrp *client.Client) (sta
 }
 
 func readSubscription(events <-chan []byte, errs <-chan error, emit func([]byte)) error {
+	warned := false
 	for events != nil || errs != nil {
 		select {
 		case event, ok := <-events:
@@ -235,6 +237,15 @@ func readSubscription(events <-chan []byte, errs <-chan error, emit func([]byte)
 		case err, ok := <-errs:
 			if !ok {
 				errs = nil
+				continue
+			}
+			// Subscribe keeps polling after overflow. Drain subsequent events and
+			// let subscribeEvents report the final drop count and exit status.
+			if errors.Is(err, client.ErrEventBufferFull) {
+				if !warned {
+					fmt.Fprintln(os.Stderr, "Event buffer full. New batches are being dropped. Use -event-block to pause polling instead.")
+					warned = true
+				}
 				continue
 			}
 			return err

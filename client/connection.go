@@ -77,6 +77,9 @@ func (c *Client) openPool(ctx context.Context, b powershell.RunspaceBackend, r c
 	if err := pool.SetMaxRunspaces(max(1, c.config.MaxRunspaces)); err != nil {
 		return nil, err
 	}
+	if err := pool.SetPipelineChannelCapacity(c.config.PipelineChannelCapacity); err != nil {
+		return nil, err
+	}
 	if limit := c.config.MaxMessageBytes; limit > 0 {
 		if err := pool.SetMaxReassembledBytes(limit); err != nil {
 			return nil, err

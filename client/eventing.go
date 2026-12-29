@@ -44,6 +44,7 @@ type EventSubscription struct {
 	ctx          context.Context
 	pollInterval time.Duration
 	pullTimeout  time.Duration
+	pullOptions  wsman.PullOptions
 	overflow     EventOverflowPolicy
 	dropped      atomic.Uint64
 	done         chan struct{}
@@ -62,6 +63,7 @@ type SubscribeOptions struct {
 	Expires        time.Duration       // Defaults to 10 minutes
 	PollInterval   time.Duration       // Defaults to 2 seconds
 	PullTimeout    time.Duration       // Client-side timeout per Pull. Defaults to 45 seconds.
+	PullOptions    wsman.PullOptions   // Server-side batch size, collection time and operation timeout.
 	EventBuffer    int                 // Capacity in XML batches, 1–65536. Zero selects 100.
 	ErrorBuffer    int                 // Capacity in errors, 1–65536. Zero selects 10.
 	OverflowPolicy EventOverflowPolicy // Defaults to EventOverflowDropNewest.
@@ -74,6 +76,9 @@ func (opt SubscribeOptions) Validate() error {
 
 func (opt *SubscribeOptions) normalize() error {
 	const maxBuffer = 1 << 16
+	if err := opt.PullOptions.Validate(); err != nil {
+		return err
+	}
 	if len(opt.ResourceURI) > 2048 {
 		return errors.New("resource URI too long (max 2KB)")
 	}
@@ -137,6 +142,7 @@ func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeO
 		ctx:          ctx,
 		pollInterval: opt.PollInterval,
 		pullTimeout:  opt.PullTimeout,
+		pullOptions:  opt.PullOptions,
 		overflow:     opt.OverflowPolicy,
 		done:         make(chan struct{}),
 	}
@@ -171,7 +177,7 @@ func (es *EventSubscription) pollLoop() {
 				return
 			}
 			pullCtx, cancel := context.WithTimeout(es.ctx, es.pullTimeout)
-			resp, err := es.client.Pull(pullCtx, es.resourceURI, enumContext, 100)
+			resp, err := es.client.PullWithOptions(pullCtx, es.resourceURI, enumContext, es.pullOptions)
 			cancel()
 			if es.ctx.Err() != nil {
 				return

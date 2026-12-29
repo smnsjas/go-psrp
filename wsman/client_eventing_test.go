@@ -86,6 +86,11 @@ func TestClient_Pull_Success(t *testing.T) {
 			if !strings.Contains(string(body), "http://schemas.xmlsoap.org/ws/2004/09/enumeration/Pull") {
 				t.Error("Expected Pull action")
 			}
+			for _, field := range []string{"<wsen:MaxElements>10</wsen:MaxElements>", "<wsen:MaxTime>PT5S</wsen:MaxTime>", "<w:OperationTimeout>PT20S</w:OperationTimeout>"} {
+				if !strings.Contains(string(body), field) {
+					t.Errorf("missing %s in legacy Pull request", field)
+				}
+			}
 
 			// Return Events
 			respXML := `
@@ -125,6 +130,13 @@ func TestClient_Pull_Success(t *testing.T) {
 	// Trimming spaces might be needed depending on unmarshal behavior, but let's check basic containment
 	if !strings.Contains(raw, "<EventA>DataA</EventA>") {
 		t.Errorf("Items.Raw missing EventA, got: %s", raw)
+	}
+}
+
+func TestPullRejectsInvalidLimitsBeforeSending(t *testing.T) {
+	c := NewClient("", nil)
+	if _, err := c.PullWithOptions(t.Context(), "", "", PullOptions{MaxElements: -1}); err == nil {
+		t.Fatal("accepted negative max elements")
 	}
 }
 

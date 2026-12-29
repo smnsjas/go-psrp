@@ -14,6 +14,7 @@ import (
 	"github.com/smnsjas/go-psrp/hvsock"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/auth"
+	"github.com/smnsjas/go-psrpcore/pipeline"
 )
 
 const onWindows = runtime.GOOS == "windows"
@@ -29,6 +30,7 @@ type options struct {
 	timeout                             time.Duration
 	openTimeout                         time.Duration
 	channelTimeout                      time.Duration
+	channelCapacity                     int
 	wsmanOptions                        wsman.RequestOptions
 	hvOptions                           hvsock.Options
 	useNTLM                             bool
@@ -98,6 +100,7 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.DurationVar(&o.timeout, "timeout", 120*time.Second, "Operation timeout including connection setup")
 	flags.DurationVar(&o.openTimeout, "open-timeout", time.Minute, "Maximum time to open the runspace")
 	flags.DurationVar(&o.channelTimeout, "channel-timeout", 0, "Wait for space in a full pipeline output channel (default 5s)")
+	flags.IntVar(&o.channelCapacity, "channel-capacity", 0, "Queued records per pipeline stream (default 100)")
 	flags.StringVar(&o.wsmanOptions.Locale, "locale", "", "WSMan message language tag (default en-US)")
 	flags.StringVar(&o.wsmanOptions.DataLocale, "data-locale", "", "WSMan data formatting language tag (defaults to -locale)")
 	flags.DurationVar(&o.wsmanOptions.OperationTimeout, "wsman-operation-timeout", 0, "WSMan server operation budget (default 60s)")
@@ -123,6 +126,9 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.IntVar(&o.subscription.EventBuffer, "event-buffer", 0, "Queued XML batches per subscription (default 100)")
 	flags.IntVar(&o.subscription.ErrorBuffer, "event-error-buffer", 0, "Queued subscription errors (default 10)")
 	flags.DurationVar(&o.subscription.PullTimeout, "event-pull-timeout", 0, "Client deadline per event poll (default 45s)")
+	flags.IntVar(&o.subscription.PullOptions.MaxElements, "event-max-elements", 0, "Requested events per Pull response (default 100)")
+	flags.DurationVar(&o.subscription.PullOptions.MaxTime, "event-max-time", 0, "Server wait for events per Pull (default 5s)")
+	flags.DurationVar(&o.subscription.PullOptions.OperationTimeout, "event-operation-timeout", 0, "WSMan operation timeout per Pull (default 20s)")
 	flags.BoolVar(&o.blockOnOverflow, "event-block", false, "Pause polling when the event buffer fills instead of dropping new batches")
 	flags.StringVar(&o.domain, "domain", ".", "Domain for HvSocket auth (use '.' for local accounts)")
 
@@ -206,6 +212,8 @@ func (o *options) validateSubscription() int {
 
 func (o *options) validateTransportOptions() int {
 	switch {
+	case o.channelCapacity < 0 || o.channelCapacity > pipeline.MaxChannelCapacity:
+		fmt.Fprintf(os.Stderr, "Pipeline channel capacity must be between 0 and %d\n", pipeline.MaxChannelCapacity)
 	case o.openTimeout < 0 || o.channelTimeout < 0:
 		fmt.Fprintln(os.Stderr, "Open and channel timeouts must be nonnegative")
 	case !o.useHvSocket && o.hvOptions != (hvsock.Options{}):

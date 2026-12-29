@@ -78,4 +78,7 @@ type Subscription struct {
 	EnumerationContext string
 	Expires            string
 	Manager            *EndpointReference
+	// IdentifierNamespace is set for a standalone reference header. An ID
+	// from the selector set stays in the selector set.
+	IdentifierNamespace string
 }
