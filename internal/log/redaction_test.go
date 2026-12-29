@@ -9,6 +9,7 @@ import (
 )
 
 func TestRedactingHandler(t *testing.T) {
+	const wantRedacted = "[REDACTED]"
 	tests := []struct {
 		name     string
 		attrs    []slog.Attr
@@ -22,8 +23,8 @@ func TestRedactingHandler(t *testing.T) {
 				slog.String("username", "admin"), // safe
 			},
 			expected: map[string]string{
-				"password":  "[REDACTED]",
-				"api_token": "[REDACTED]",
+				"password":  wantRedacted,
+				"api_token": wantRedacted,
 				"username":  "admin",
 			},
 		},
@@ -34,8 +35,8 @@ func TestRedactingHandler(t *testing.T) {
 				slog.String("AUTH_KEY", "xyz"),
 			},
 			expected: map[string]string{
-				"UserPassword": "[REDACTED]",
-				"AUTH_KEY":     "[REDACTED]",
+				"UserPassword": wantRedacted,
+				"AUTH_KEY":     wantRedacted,
 			},
 		},
 		{
@@ -47,7 +48,7 @@ func TestRedactingHandler(t *testing.T) {
 				),
 			},
 			expected: map[string]string{
-				"credentials.password": "[REDACTED]",
+				"credentials.password": wantRedacted,
 				"credentials.user":     "visible",
 			},
 		},

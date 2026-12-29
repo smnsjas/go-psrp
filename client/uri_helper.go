@@ -14,10 +14,8 @@ func (c *Client) buildResourceURI() string {
 
 	const base = "http://schemas.microsoft.com/powershell/"
 	if c.config.ConfigurationName != "" {
-		// Validate ConfigurationName (no path separators/special chars logic if needed)
-		// For now, we trust it but ensure it's not trying to escape protocol scheme
+		// New rejects separators. Keep the fallback for zero-value clients.
 		if strings.Contains(c.config.ConfigurationName, "/") || strings.Contains(c.config.ConfigurationName, "\\") {
-			c.logWarn("ConfigurationName contains path separators, using default (name=%s)", c.config.ConfigurationName)
 			return base + "Microsoft.PowerShell"
 		}
 		return base + c.config.ConfigurationName

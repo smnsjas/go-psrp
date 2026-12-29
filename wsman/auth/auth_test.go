@@ -8,22 +8,35 @@ import (
 	"testing"
 )
 
+const (
+	testAdminUsername   = "admin"
+	testUsername        = "user"
+	testPassword        = "pass"
+	testDomain          = "domain"
+	testNTLMScheme      = "NTLM"
+	transportUsername   = "testuser"
+	transportPassword   = "testpass"
+	missingUsernameCase = "missing_username"
+)
+
 // TestCredentials verifies Credentials struct.
 func TestCredentials(t *testing.T) {
+	const adminPassword = "secret"
+	const adminDomain = "DOMAIN"
 	creds := Credentials{
-		Username: "admin",
-		Password: "secret",
-		Domain:   "DOMAIN",
+		Username: testAdminUsername,
+		Password: adminPassword,
+		Domain:   adminDomain,
 	}
 
-	if creds.Username != "admin" {
-		t.Errorf("Username = %q, want %q", creds.Username, "admin")
+	if creds.Username != testAdminUsername {
+		t.Errorf("Username = %q, want %q", creds.Username, testAdminUsername)
 	}
-	if creds.Password != "secret" {
-		t.Errorf("Password = %q, want %q", creds.Password, "secret")
+	if creds.Password != adminPassword {
+		t.Errorf("Password = %q, want %q", creds.Password, adminPassword)
 	}
-	if creds.Domain != "DOMAIN" {
-		t.Errorf("Domain = %q, want %q", creds.Domain, "DOMAIN")
+	if creds.Domain != adminDomain {
+		t.Errorf("Domain = %q, want %q", creds.Domain, adminDomain)
 	}
 }
 
@@ -38,14 +51,14 @@ func TestBasicAuth_Name(t *testing.T) {
 // TestBasicAuth_Transport verifies the transport wrapper.
 func TestBasicAuth_Transport(t *testing.T) {
 	creds := Credentials{
-		Username: "testuser",
-		Password: "testpass",
+		Username: transportUsername,
+		Password: transportPassword,
 	}
 	auth := NewBasicAuth(creds)
 
 	// Create a test server that checks auth header
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get("Authorization")
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeader := r.Header.Get(testAuthorizationHeader)
 		if authHeader == "" {
 			t.Error("missing Authorization header")
 			w.WriteHeader(http.StatusUnauthorized)
@@ -67,7 +80,7 @@ func TestBasicAuth_Transport(t *testing.T) {
 			return
 		}
 
-		expected := "testuser:testpass"
+		expected := transportUsername + ":" + transportPassword
 		if string(decoded) != expected {
 			t.Errorf("decoded credentials = %q, want %q", string(decoded), expected)
 			w.WriteHeader(http.StatusUnauthorized)
@@ -80,14 +93,14 @@ func TestBasicAuth_Transport(t *testing.T) {
 
 	// Create client with auth transport
 	client := &http.Client{
-		Transport: auth.Transport(http.DefaultTransport),
+		Transport: auth.Transport(server.Client().Transport),
 	}
 
 	resp, err := client.Get(server.URL)
 	if err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
@@ -97,16 +110,16 @@ func TestBasicAuth_Transport(t *testing.T) {
 // TestNTLMAuth_Name verifies the auth scheme name.
 func TestNTLMAuth_Name(t *testing.T) {
 	auth := NewNTLMAuth(Credentials{})
-	if auth.Name() != "NTLM" {
-		t.Errorf("Name() = %q, want %q", auth.Name(), "NTLM")
+	if auth.Name() != testNTLMScheme {
+		t.Errorf("Name() = %q, want %q", auth.Name(), testNTLMScheme)
 	}
 }
 
 // TestNTLMAuth_Transport verifies NTLM transport is created.
 func TestNTLMAuth_Transport(t *testing.T) {
 	creds := Credentials{
-		Username: "testuser",
-		Password: "testpass",
+		Username: transportUsername,
+		Password: transportPassword,
 		Domain:   "TESTDOMAIN",
 	}
 	auth := NewNTLMAuth(creds)
@@ -137,32 +150,32 @@ func TestCredentials_Validate(t *testing.T) {
 		{
 			name: "valid_user_pass",
 			creds: Credentials{
-				Username: "user",
-				Password: "pass",
+				Username: testUsername,
+				Password: testPassword,
 			},
 			wantErr: false,
 		},
 		{
 			name: "valid_domain_user_pass",
 			creds: Credentials{
-				Username: "user",
-				Password: "pass",
-				Domain:   "domain",
+				Username: testUsername,
+				Password: testPassword,
+				Domain:   testDomain,
 			},
 			wantErr: false,
 		},
 		{
-			name: "missing_username",
+			name: missingUsernameCase,
 			creds: Credentials{
 				Username: "",
-				Password: "pass",
+				Password: testPassword,
 			},
 			wantErr: true,
 		},
 		{
 			name: "missing_password_basic",
 			creds: Credentials{
-				Username: "user",
+				Username: testUsername,
 				Password: "",
 			},
 			wantErr: true,
@@ -187,20 +200,20 @@ func TestCredentials_ValidateForKerberos(t *testing.T) {
 		{
 			name: "valid_kerb",
 			creds: Credentials{
-				Username: "user",
+				Username: testUsername,
 			},
 			wantErr: false,
 		},
 		{
 			name: "valid_kerb_with_pass",
 			creds: Credentials{
-				Username: "user",
-				Password: "pass",
+				Username: testUsername,
+				Password: testPassword,
 			},
 			wantErr: false,
 		},
 		{
-			name: "missing_username",
+			name: missingUsernameCase,
 			creds: Credentials{
 				Username: "",
 			},
@@ -214,5 +227,18 @@ func TestCredentials_ValidateForKerberos(t *testing.T) {
 				t.Errorf("ValidateForKerberos() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestCredentialTransportsRejectOpaqueTLSPolicy(t *testing.T) {
+	base := &MockRoundTripper{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		t.Fatal("sent a request through an unverified transport")
+		return nil, nil
+	}}
+	for _, a := range []Authenticator{NewBasicAuth(Credentials{}), NewNTLMAuth(Credentials{})} {
+		req := httptest.NewRequest(http.MethodPost, "https://example.test", strings.NewReader("body"))
+		if _, err := a.Transport(base).RoundTrip(req); err == nil {
+			t.Errorf("%s accepted an opaque transport", a.Name())
+		}
 	}
 }

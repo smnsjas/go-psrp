@@ -33,7 +33,7 @@ func isRetryableError(err error) bool {
 		return false
 	}
 
-	// Non-retryable: User cancelled
+	// Non-retryable: User canceled
 	if errors.Is(err, context.Canceled) {
 		return false
 	}

@@ -6,6 +6,11 @@ import (
 	"testing"
 )
 
+const (
+	testSenderFaultCode         = "s:Sender"
+	testInvalidSelectorsSubcode = "w:InvalidSelectors"
+)
+
 // TestParseFault verifies SOAP fault parsing.
 func TestParseFault(t *testing.T) {
 	faultXML := `<?xml version="1.0" encoding="UTF-8"?>
@@ -37,12 +42,12 @@ func TestParseFault(t *testing.T) {
 		t.Fatalf("ParseFault failed: %v", err)
 	}
 
-	if fault.Code != "s:Sender" {
-		t.Errorf("Code = %q, want %q", fault.Code, "s:Sender")
+	if fault.Code != testSenderFaultCode {
+		t.Errorf("Code = %q, want %q", fault.Code, testSenderFaultCode)
 	}
 
-	if fault.Subcode != "w:InvalidSelectors" {
-		t.Errorf("Subcode = %q, want %q", fault.Subcode, "w:InvalidSelectors")
+	if fault.Subcode != testInvalidSelectorsSubcode {
+		t.Errorf("Subcode = %q, want %q", fault.Subcode, testInvalidSelectorsSubcode)
 	}
 
 	if !strings.Contains(fault.Reason, "shell was not found") {
@@ -78,14 +83,14 @@ func TestParseFault_NotAFault(t *testing.T) {
 // TestFault_Error verifies the Fault error interface.
 func TestFault_Error(t *testing.T) {
 	fault := &Fault{
-		Code:    "s:Sender",
-		Subcode: "w:InvalidSelectors",
+		Code:    testSenderFaultCode,
+		Subcode: testInvalidSelectorsSubcode,
 		Reason:  "Shell not found",
 	}
 
 	errStr := fault.Error()
 
-	if !strings.Contains(errStr, "s:Sender") {
+	if !strings.Contains(errStr, testSenderFaultCode) {
 		t.Errorf("error message should contain code")
 	}
 	if !strings.Contains(errStr, "Shell not found") {
@@ -127,7 +132,7 @@ func TestFault_IsAccessDenied(t *testing.T) {
 		},
 		{
 			name:     "not access denied",
-			fault:    &Fault{Code: "s:Sender"},
+			fault:    &Fault{Code: testSenderFaultCode},
 			expected: false,
 		},
 	}

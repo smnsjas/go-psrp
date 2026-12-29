@@ -6,8 +6,79 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 <!-- markdownlint-enable MD013 -->
 
-Complete PowerShell Remoting Protocol implementation for Go with multiple
-transport layers.
+PowerShell Remoting Protocol client for Go with multiple transport layers.
+
+## Build and run
+
+Use **Go 1.27.5** from the root of this `go-psrp` checkout. The first build
+downloads the dependencies in [go.mod](go.mod), including `go-psrpcore`.
+You can build the CLI and view its help without PowerShell, a second checkout
+or a remote server.
+
+### macOS and Linux
+
+```sh
+go version
+go build -o ./psrp-client ./cmd/psrp-client
+./psrp-client -h
+```
+
+### Windows PowerShell
+
+```powershell
+go version
+go build -o .\psrp-client.exe ./cmd/psrp-client
+.\psrp-client.exe -h
+```
+
+Both print `Usage of psrp-client:` and the available flags. For a one-off
+run, use `go run ./cmd/psrp-client -h`. Build the whole package so Go
+includes the files that define the flags, credentials and operations.
+
+### Run a remote command
+
+Use a host you administer with a [WinRM HTTPS listener](#winrm-server-setup)
+and a trusted certificate for its hostname. Replace the example host and
+account below. The default port is 5986.
+
+On macOS or Linux, this example requests NTLM over HTTPS. Enter the password
+at the prompt. For automation, supply `PSRP_PASSWORD` from a secret store.
+
+```sh
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm -script 'Get-Date'
+```
+
+On Windows, omit `-user` to use your signed-in account through SSPI.
+
+```powershell
+.\psrp-client.exe -server server.example.com -script 'Get-Date'
+```
+
+The command runs on the server. For a local PowerShell smoke test without
+WinRM, see the [go-psrpcore example](https://github.com/smnsjas/go-psrpcore/tree/b45ae2bac8012097466d42f0f444459c0048b3c2/cmd/psrp-client).
+For Kerberos, Hyper-V and other options see [CLI tool](#cli-tool).
+
+### Cross-compile from macOS or Linux
+
+```sh
+GOOS=darwin GOARCH=arm64 go build -o ./psrp-client-darwin-arm64 ./cmd/psrp-client
+GOOS=linux GOARCH=amd64 go build -o ./psrp-client-linux-amd64 ./cmd/psrp-client
+GOOS=windows GOARCH=amd64 go build -o ./psrp-client.exe ./cmd/psrp-client
+```
+
+Run the resulting binary on the matching operating system and architecture.
+
+### Other commands
+
+Use `go build ./...` to compile all packages without saving executables.
+These commands show each diagnostic tool's options without opening a
+connection. Use a dedicated test host for the reconnect and load tests.
+
+| Purpose | Command |
+| ------- | ------- |
+| Concurrent PowerShell commands | `go run ./cmd/psrp-demo -h` |
+| Session disconnect and reconnect | `go run ./cmd/psrp-reconnect-test -h` |
+| Load and queue limits | `go run ./cmd/psrp-stress-test -h` |
 
 ## Overview
 
@@ -51,30 +122,22 @@ adding transport layers, making it ready for production PowerShell remoting.
   - **WSMan/WinRM** - HTTP/HTTPS with SOAP (standard remote PowerShell)
   - **HVSocket** - PowerShell Direct to Hyper-V VMs (Windows only)
 - **Authentication**
-  - Basic, NTLM (explicit credentials)
-    - Supports **Extended Protection (Channel Binding Tokens)** for NTLM
-  - Kerberos (pure Go via gokrb5, cross-platform)
-    - Supports **Channel Binding Tokens (CBT)** for HTTPS (hardened security)
-    - WSMan/PSRP over HTTP uses DCE-style GSS wrap tokens (RFC 4121
-      Section 4.2.4); enabled automatically
-    - For custom SPNEGO usage, call `spnego.ClientContext.SetWrapTokenDCE(true)`
-  - Windows SSPI (native Negotiate/Kerberos on Windows)
-    - Supports both **NTLM** and **Kerberos** with CBT via SSPI
+  - Basic and NTLM require verified HTTPS. NTLM supports channel binding.
+  - Kerberos uses Windows SSPI or the cross-platform Go Kerberos library.
+  - HTTP requires mutually authenticated Kerberos and message protection.
 - **Full PSRP Support** - RunspacePools, Pipelines, Output streams
 - **Resilient** - Built-in keepalive support (transport-aware) and
   configurable idle timeouts
 - **High-Level API** - Simple command execution
 - **Secure** - TLS 1.2+ by default, pure Go implementation
 
-## Installation
+## Use the Go client library
 
-```bash
-go get github.com/smnsjas/go-psrp
-```
-
-## Quick Start
-
-### Basic Usage (WSMan)
+The published `v0.2.0` release pins a core revision that Go can no longer
+fetch. To try the current API, create a new directory called `psrp-example`
+beside this `go-psrp` checkout. Save the following program as `main.go`
+in that directory. It uses the same verified HTTPS and NTLM connection as
+the first CLI example.
 
 ```go
 package main
@@ -83,103 +146,132 @@ import (
     "context"
     "fmt"
     "log"
+    "os"
+    "time"
 
     "github.com/smnsjas/go-psrp/client"
 )
 
 func main() {
-    // Configure the client
+    if err := run(); err != nil {
+        log.Fatal(err)
+    }
+}
+
+func run() error {
     cfg := client.DefaultConfig()
-    cfg.Username = "administrator"
-    cfg.Password = "password"
-    cfg.UseTLS = true
-    cfg.Port = 5986
-    cfg.InsecureSkipVerify = true // Only for testing!
-
-    // Create the client
-    c, err := client.New("server.domain.com", cfg)
+    cfg.AuthType = client.AuthNTLM
+    cfg.Username = os.Getenv("PSRP_USERNAME")
+    cfg.Password = os.Getenv("PSRP_PASSWORD")
+    c, err := client.New(os.Getenv("PSRP_SERVER"), cfg)
     if err != nil {
-        log.Fatal(err)
+        return err
     }
+    defer c.Close(context.Background())
 
-    ctx := context.Background()
-
-    // Connect to the server
+    ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+    defer cancel()
     if err := c.Connect(ctx); err != nil {
-        log.Fatal(err)
+        return err
     }
-    defer c.Close(ctx)
-
-    // Execute a PowerShell command
-    result, err := c.Execute(ctx, "Get-Process | Select-Object -First 5 Name, Id")
+    result, err := c.Execute(ctx, "Get-Date")
     if err != nil {
-        log.Fatal(err)
+        return err
     }
-
+    if result.HadErrors {
+        return fmt.Errorf("Get-Date returned %d PowerShell errors", len(result.Errors))
+    }
     for _, obj := range result.Output {
         fmt.Printf("%+v\n", obj)
     }
+    return nil
 }
 ```
 
+Run these commands **inside `psrp-example`**. The local replacement belongs
+to the example module only. Adjust the relative path if your checkout has a
+different directory name.
+
+```sh
+go mod init example.com/psrp-example
+go mod edit -replace=github.com/smnsjas/go-psrp=../go-psrp
+go mod tidy
+go build .
+```
+
+To run it, set `PSRP_SERVER`, `PSRP_USERNAME` and `PSRP_PASSWORD` in the
+example process's environment, then run `go run .`. The first two variables
+are specific to this sample. The CLI uses `-server` and `-user`.
+
+The remaining Go snippets show individual operations or configuration
+options. They assume the surrounding `run` function above. Add the standard
+library imports each snippet uses, such as `sync` for concurrent execution.
+Apply configuration changes before `client.New`. For operations, use a
+connected client `c` and a live context `ctx`.
+
 ### Concurrent Execution
 
-To execute commands in parallel, configure `MaxRunspaces` > 1:
+Set `cfg.MaxRunspaces = 5` before calling `client.New`. After connecting,
+use `sync.WaitGroup` to keep the client open until both commands finish.
 
 ```go
-cfg := client.DefaultConfig()
-cfg.MaxRunspaces = 5 // Allow 5 concurrent pipelines
-
-c, _ := client.New(target, cfg)
-// ... connect ...
-
-// These will run in parallel (up to 5):
-go c.Execute(ctx, "Start-Sleep 5; 'Job 1'")
-go c.Execute(ctx, "Start-Sleep 5; 'Job 2'")
+var wg sync.WaitGroup
+for _, script := range []string{"Get-Date", "Get-Process"} {
+    wg.Go(func() {
+        result, err := c.Execute(ctx, script)
+        if err != nil {
+            log.Printf("%s failed: %v", script, err)
+            return
+        }
+        log.Printf("%s returned %d objects and %d errors",
+            script, len(result.Output), len(result.Errors))
+    })
+}
+wg.Wait()
 ```
 
 ### Streaming Output
 
-For long-running commands, process output in real-time:
+This short command emits ten output records. Call `Wait` to check the
+pipeline's final status. For commands that also write errors, warnings or
+other streams, drain those channels concurrently so their buffers cannot fill.
 
 ```go
-// Returns channels immediately
-<!-- markdownlint-disable MD013 -->
-stream, err := c.ExecuteStream(ctx, "1..10 | ForEach-Object { $_; Start-Sleep 1 }")
-<!-- markdownlint-enable MD013 -->
+script := "1..10 | ForEach-Object { $_; Start-Sleep 1 }"
+stream, err := c.ExecuteStream(ctx, script)
 if err != nil {
-    log.Fatal(err)
+    return err
 }
-
-// Consuming channels (Output, Error, Warning, etc.)
-for output := range stream.Output {
-    fmt.Println("Received:", output)
+for msg := range stream.Output {
+    fmt.Println(string(msg.Data)) // Raw CLIXML
 }
-// Note: ExecuteStream handles cleanup automatically when streams are consumed
+return stream.Wait()
 ```
 
 ### WS-Management Eventing (WMI Events)
 
-Subscribe to WMI events using WS-Eventing:
+Subscribe to process creation events over WSMan. This example stops at
+the first polling error or when the subscription closes.
 
 ```go
-// Subscribe to process trace events
 sub, err := c.Subscribe(ctx, "SELECT * FROM Win32_ProcessStartTrace")
 if err != nil {
-    log.Fatal(err)
+    return err
 }
 defer sub.Close()
 
-// Consume event stream
 for {
     select {
     case event, ok := <-sub.Events:
         if !ok {
-            return
+            return nil
         }
-        fmt.Printf("Event: %s\n", string(event))
-    case err := <-sub.Errors:
-        log.Printf("Error: %v", err)
+        fmt.Printf("Event: %s\n", event)
+    case err, ok := <-sub.Errors:
+        if !ok {
+            return nil
+        }
+        return err
     }
 }
 ```
@@ -191,13 +283,27 @@ for {
 Disconnect from a session and reconnect later:
 
 ```go
-// 1. Disconnect (session keeps running on server)
-shellID := c.ShellID()
-err := c.Disconnect(ctx)
+// Save the original pool, message counter and outstanding command IDs.
+if err := c.SaveState(path); err != nil {
+    return err
+}
+if err := c.Disconnect(ctx); err != nil {
+    return err
+}
 
-// 2. Reconnect later
-c2, _ := client.New(target, cfg)
-err := c2.Reconnect(ctx, shellID)
+// Later, use the same endpoint and PowerShell configuration.
+state, err := client.LoadState(path)
+if err != nil {
+    return err
+}
+c2, err := client.New(target, cfg)
+if err != nil {
+    return err
+}
+defer c2.Close(context.Background())
+if err := c2.ReconnectSession(ctx, state); err != nil {
+    return err
+}
 ```
 
 #### Automatic Reconnection
@@ -217,13 +323,10 @@ cfg.Reconnect.MaxAttempts = 5              // Max retry attempts (0 = infinite)
 cfg.Reconnect.InitialDelay = 1 * time.Second  // Delay before first retry
 cfg.Reconnect.MaxDelay = 30 * time.Second     // Max delay cap (exponential backoff)
 cfg.Reconnect.Jitter = 0.2                    // Randomness factor (0.0-1.0)
-
-c, _ := client.New(target, cfg)
-c.Connect(ctx)
-
-// Commands automatically retry on transient failures
-result, err := c.Execute(ctx, "Get-Process") // Retries if connection drops mid-command
 ```
+
+Apply these settings before connecting. Reconnection restores the session.
+It does not replay a command whose outcome is unknown.
 
 This is especially useful for:
 
@@ -233,8 +336,9 @@ This is especially useful for:
 
 #### Command Retry (Transient Errors)
 
-Configure retry logic for transient command-level errors (network blips,
-timeouts):
+Only enable retries on a client dedicated to idempotent commands. A lost
+response can mean the server already ran the script. Configure the policy
+before passing `cfg` to `client.New`.
 
 ```go
 // Enable command retry
@@ -242,9 +346,6 @@ cfg.Retry = client.DefaultRetryPolicy()
 cfg.Retry.MaxAttempts = 3
 cfg.Retry.InitialDelay = 100 * time.Millisecond
 cfg.Retry.MaxDelay = 5 * time.Second
-
-// IMPORTANT: Only use for idempotent commands!
-result, err := c.Execute(ctx, "Get-Process")
 ```
 
 #### Circuit Breaker (Fail Fast)
@@ -267,18 +368,32 @@ cfg := client.DefaultConfig()
 cfg.Transport = client.TransportHvSocket
 cfg.VMID = "12345678-1234-1234-1234-123456789abc" // VM GUID
 cfg.Username = "administrator"
-cfg.Password = "vmpassword"
+cfg.Password = os.Getenv("PSRP_PASSWORD")
 cfg.Domain = "."  // "." for local accounts
 
-c, err := client.New("", cfg)  // Server not needed for HVSocket
+c, err := client.New("", cfg) // No server hostname is needed.
+if err != nil {
+    return err
+}
+defer c.Close(context.Background())
+if err := c.Connect(ctx); err != nil {
+    return err
+}
 ```
 
 ### Using NTLM Authentication
 
+When using the low-level Basic or NTLM handlers, pass a standard
+`*http.Transport` configured with certificate verification and the standard
+TLS dialer. Custom round trippers cannot establish these guarantees.
+
+Direct NTLM requires verified HTTPS. Keep certificate
+validation enabled.
+
 ```go
 cfg := client.DefaultConfig()
 cfg.Username = "DOMAIN\\user"  // Note: DOMAIN\user format
-cfg.Password = "password"
+cfg.Password = os.Getenv("PSRP_PASSWORD")
 cfg.AuthType = client.AuthNTLM
 cfg.UseTLS = true
 cfg.Port = 5986
@@ -287,10 +402,17 @@ cfg.EnableCBT = true // Enable Extended Protection (requires HTTPS)
 
 ### Using Kerberos Authentication (Cross-Platform)
 
+`AuthKerberos` requires Kerberos throughout the exchange. The default
+`AuthNegotiate` uses SSPI on Windows and checks for a mutually authenticated
+Kerberos context. On other systems it uses the Go Kerberos provider. If the
+default system Kerberos configuration is absent, `AuthNegotiate` can use NTLM with explicit password credentials over verified HTTPS. A
+credential cache, keytab, explicit configuration or failed login disables this fallback. Use `AuthNTLM` to request
+NTLM directly.
+
 ```go
 cfg := client.DefaultConfig()
 cfg.Username = "user"
-cfg.Password = "password"
+cfg.Password = os.Getenv("PSRP_PASSWORD")
 cfg.AuthType = client.AuthKerberos
 cfg.Realm = "WIN.DOMAIN.COM"
 cfg.Krb5ConfPath = "/etc/krb5.conf"
@@ -298,13 +420,14 @@ cfg.UseTLS = true
 cfg.Port = 5986
 ```
 
-With pre-existing Kerberos tickets (`kinit`):
+With a file credential cache from `kinit` on non-Windows systems:
 
 ```go
 cfg := client.DefaultConfig()
 cfg.AuthType = client.AuthKerberos
 cfg.Realm = "WIN.DOMAIN.COM"
-cfg.CCachePath = "/tmp/krb5cc_1000" // Or use KRB5CCNAME env var
+cfg.Username = "user"
+cfg.CCachePath = "/tmp/krb5cc_1000"
 cfg.UseTLS = true
 ```
 
@@ -315,7 +438,7 @@ On Windows, the client can use the system's Negotiate provider:
 ```go
 cfg := client.DefaultConfig()
 cfg.Username = "DOMAIN\\user"
-cfg.Password = "password"
+cfg.Password = os.Getenv("PSRP_PASSWORD")
 cfg.AuthType = client.AuthNegotiate  // Uses Windows SSPI on Windows
 cfg.UseTLS = true
 ```
@@ -347,24 +470,21 @@ Configure HTTP/HTTPS proxy for corporate environments:
 cfg := client.DefaultConfig()
 // ... auth settings ...
 
-// Use explicit proxy
-cfg.ProxyURL = "http://proxy.corp.com:8080"
-
-// Or bypass proxy entirely (ignores HTTP_PROXY env vars)
-cfg.ProxyURL = "direct"
-
-// Default (empty string): uses environment variables
-// (HTTP_PROXY, HTTPS_PROXY, NO_PROXY)
+// Set one of these values before client.New.
+cfg.ProxyURL = "http://proxy.example.com:8080"
+// cfg.ProxyURL = "direct" // Ignore environment proxy settings.
+// cfg.ProxyURL = ""       // Use HTTP_PROXY, HTTPS_PROXY and NO_PROXY.
 ```
 
-CLI usage:
+The CLI uses the same proxy settings. To specify a proxy or bypass the
+environment for one connection, use one of these commands.
 
-```bash
-# Use proxy
-./psrp-client -server host -user admin -tls -proxy http://proxy:8080 ...
+```sh
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -proxy http://proxy.example.com:8080 -script 'Get-Date'
 
-# Bypass proxy
-./psrp-client -server host -user admin -tls -proxy direct ...
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -proxy direct -script 'Get-Date'
 ```
 
 ## Logging
@@ -383,33 +503,25 @@ The library and CLI support enhanced structured logging with:
 
 ### CLI Logging
 
-```bash
-# Log to stderr (default)
-./psrp-client ... -loglevel info
+Use `-loglevel` to enable CLI logging. The first command logs to stderr.
+The second writes JSON to a file in the current directory and suppresses
+stderr logging.
 
-# Log to file (JSON format) with rotation
-./psrp-client ... -loglevel debug -logfile /var/log/psrp.log -logformat json
+```sh
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -script 'Get-Date' -loglevel info
 
-# Quiet mode (log to file only)
-./psrp-client ... -loglevel info -logfile psrp.log -quiet
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -script 'Get-Date' -loglevel info -logfile psrp.log -logformat json -quiet
 ```
 
-By default, file logging rotates at 10MB and keeps 5 backups. You can
-configure this:
-
-```bash
-./psrp-client ... -logrotate-max-size 50 -logrotate-max-files 10
-```
+Files rotate at 10 MiB with five backups by default. Add
+`-logrotate-max-size 50 -logrotate-max-files 10` to adjust those limits.
 
 ### Environment Variables
 
-Global logging can be enabled setting the `PSRP_LOG_LEVEL` environment variable:
-
-```bash
-export PSRP_LOG_LEVEL=info  # options: debug, info, warn, error
-export PSRP_LOG_FILE=/var/log/psrp.log
-export PSRP_LOG_FORMAT=json
-```
+The Go client reads `PSRP_LOG_LEVEL` when no logger is configured. The CLI
+reads `PSRP_LOG_FILE` and `PSRP_LOG_FORMAT` when you supply `-loglevel`.
 
 ### Custom Logger
 
@@ -421,73 +533,115 @@ logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
     Level: slog.LevelInfo,
 }))
 
-// Inject it into the client
-client.SetSlogLogger(logger)
+// Set the logger on the client before connecting.
+c.SetSlogLogger(logger)
 ```
 
 ## CLI Tool
 
-A command-line tool is included for testing and quick scripts:
+Start with [Build and run](#build-and-run) to compile the client and run
+`Get-Date` over HTTPS. Use `./psrp-client -h` for the available flags.
 
-```bash
-# Build the CLI
-go build ./cmd/psrp-client
+### Kerberos with a file cache
 
-# WSMan with NTLM
-./psrp-client -server myserver -user "DOMAIN\\admin" -tls -ntlm \
-    -script "Get-Process | Select-Object -First 5"
+On macOS or Linux, use a valid ticket cache for the specified principal.
+Replace the host, username, realm and cache path. If your configuration is
+outside `/etc/krb5.conf`, set `KRB5_CONFIG` or supply `-krb5conf`.
 
-# WSMan with Kerberos (using credential cache)
-./psrp-client -server myserver -user testuser -realm WIN.DOMAIN.COM \
-    -ccache /tmp/krb5cc_501 -tls -insecure \
-    -script "Get-Service"
-
-# PowerShell Direct (HVSocket) - Windows only
-./psrp-client -hvsocket -vmid "12345678-..." -user admin -domain "." \
-    -script "Get-Process"
+```sh
+./psrp-client -server server.example.com -user alice -kerberos \
+    -realm EXAMPLE.COM -ccache /path/to/krb5cc -script 'Get-Service'
 ```
+
+Windows uses SSPI. Omit `-ccache` and use `-kerberos` to require Kerberos.
+
+### PowerShell Direct from a Hyper-V host
+
+Run this in PowerShell on the Windows Hyper-V host with permission to
+access the VM and the Hyper-V module installed. Replace the VM name and
+local guest username. Enter the **guest** password when prompted.
+
+```powershell
+$vmId = (Get-VM -Name 'ExampleVM').VMId
+.\psrp-client.exe -hvsocket -vmid $vmId -user alice -domain '.' -script 'Get-Date'
+```
+
+### Measuring pipeline input
+
+`-bench-input N` sends the same prepared sequence individually and in a batch,
+then checks the sequence and count on the server. It measures both sending and
+full completion. WSMan counts successful HTTP writes for input and end-of-input,
+including authentication if needed. Receive polls are excluded. PowerShell
+Direct uses a socket and reports timings without an HTTP count.
 
 ### CLI Flags
 
 | Flag | Description | Default |
 | ---- | ----------- | ------- |
-| `-server` | WinRM server hostname | (required for WSMan) |
-| `-user` | Username | (required) |
-| `-pass` | Password (or use `PSRP_PASSWORD` env) | - |
-| `-script` | PowerShell script to execute | `Get-Process` |
-| `-tls` | Use HTTPS | `false` |
-| `-port` | WinRM port | 5985/5986 |
-| `-ntlm` | Use NTLM auth | `false` |
-| `-kerberos` | Use Kerberos auth | `false` |
-| `-realm` | Kerberos realm | - |
-| `-krb5conf` | Path to krb5.conf | `/etc/krb5.conf` |
-| `-ccache` | Kerberos credential cache | `$KRB5CCNAME` |
-| `-insecure` | Skip TLS verification | `false` |
-| `-timeout` | Operation timeout | `60s` |
+| `-server` | Trusted WinRM hostname or absolute URL | Required for WSMan |
+| `-user` | Username | Required unless using Windows SSO |
+| `-pass` | Password (prefer the prompt or `PSRP_PASSWORD`) | - |
+| `-script` | PowerShell script or WinRS command | None |
+| `-tls` | Use verified HTTPS | `true` |
+| `-port` | WinRM port | 5986 HTTPS / 5985 HTTP |
+| `-ntlm` | Require NTLM over verified HTTPS | `false` |
+| `-kerberos` | Require Kerberos | `false` |
+| `-realm` | Kerberos realm | `PSRP_REALM` |
+| `-krb5conf` | Path to krb5.conf | `KRB5_CONFIG` or `/etc/krb5.conf` |
+| `-ccache` | Kerberos credential cache on macOS or Linux | `KRB5CCNAME` or detection with `-kerberos` |
+| `-spn` | Kerberos service principal name | `WSMAN/<host>` |
+| `-insecure` | Skip TLS verification (incompatible with `-ntlm`) | `false` |
+| `-timeout` | Operation timeout | `120s` |
 | `-hvsocket` | Use HVSocket transport | `false` |
 | `-vmid` | VM GUID for HVSocket | - |
 | `-domain` | Domain for HVSocket auth | `.` |
 | `-configname` | PowerShell configuration name | - |
 | `-loglevel` | Log level (`debug`, `info`, `warn`, `error`) | - |
-| `-keepalive` | PSRP Keepalive interval (e.g., `30s`) | `0` (disabled) |
+| `-keepalive` | HVSocket keepalive interval (e.g., `30s`) | `0` (disabled) |
 | `-idle-timeout` | WSMan Shell idle timeout (ISO8601, e.g. `PT1H`) | `PT30M` |
-| `-reconnect` | Reconnect to existing ShellID | - |
+| `-max-runspaces` | Maximum concurrent pipelines | `1` |
+| `-sessionid` | Explicit session ID for testing persistence | - |
+| `-disconnect` | Disconnect after execution and leave the shell open | `false` |
+| `-reconnect` | Reconnect to an existing ShellID with `-poolid` | - |
+| `-poolid` | Original PSRP pool UUID for `-reconnect` | - |
 | `-subscribe` | Subscribe to WMI events (WQL query) | - |
 | `-list-sessions` | List disconnected sessions on server | `false` |
-| `-cleanup` | Cleanup (remove) disconnected sessions | `false` |
-| `-recover` | Recover output from pipeline with CommandID | - |
-| `-async` | Start command and disconnect immediately | `false` |
-| `-save-session` | Save session state to file on disconnect | - |
-| `-restore-session` | Restore session state from file | - |
+| `-cleanup` | Remove disconnected sessions with `-list-sessions` | `false` |
+| `-recover` | Recover a saved PSRP pipeline ID with `-restore-session` | - |
+| `-async` | Detach a PowerShell `-script` with `-save-session` | `false` |
+| `-save-session` | Save recoverable session and job IDs to a local state file | - |
+| `-restore-session` | Restore state on the same target with a compatible transport | - |
 | `-cbt` | Enable NTLM Channel Binding Tokens (Extended Protection) | `false` |
 | `-auto-reconnect` | Enable automatic reconnection on failures | `false` |
-| `-cmd` | Use WinRS (cmd.exe) instead of PowerShell | `false` |
+| `-cmd` | Run `-script` with WinRS over WSMan | `false` |
 | `-proxy` | HTTP proxy URL (use 'direct' to bypass) | env vars |
 | `-logfile` | Write logs to file | stderr |
 | `-logformat` | Log output format (`text` or `json`) | `text` |
 | `-quiet` | Suppress stderr logging | `false` |
 | `-logrotate-max-size` | Max log size in MB | `10` |
 | `-logrotate-max-files` | Max log backups to keep | `5` |
+| `-copy` | Upload local file (`local=>remote`) | - |
+| `-fetch` | Download remote file (`remote=>local`) | - |
+| `-verify` | Verify transfer with SHA-256 checksums | `false` |
+| `-chunk-size` | Bytes per chunk, 0 selects default | 262144 WSMan / 1048576 HVSocket |
+| `-concurrency` | Transfer workers, 0 selects default | 4 WSMan / 2 HVSocket uploads, 1 download |
+| `-no-overwrite` | Fail if destination exists | `false` |
+| `-retry-attempts` | Total attempts including the first execution | `0` (disabled) |
+| `-retry-delay` | Initial retry delay | `100ms` |
+| `-retry-max-delay` | Maximum delay between attempts | `5s` |
+| `-retry-max-duration` | Time limit across attempts | `0` (no extra limit) |
+| `-idempotent` | Explicitly permit replay of an idempotent script | `false` |
+| `-breaker-threshold` | Failures before the circuit opens, 0 disables | `5` |
+| `-breaker-timeout` | Time before probing an open circuit | `30s` |
+| `-bench-input` | Compare sending N items individually and in a batch | `0` |
+| `-test-single` | Send N items individually to a PowerShell `-script` | `0` |
+| `-test-batch` | Send N items in a batch to a PowerShell `-script` | `0` |
+| `-test-concurrency` | Run N concurrent built-in commands | `0` |
+
+Retries are disabled by default. The CLI requires `-retry-attempts` to be paired
+with a synchronous PowerShell `-script` and `-idempotent`. Saved state is bound
+to the original target and transport. Legacy state files containing output
+paths are rejected. Detached command failures are reported during recovery.
 
 ## Package Structure
 
@@ -496,90 +650,94 @@ go build ./cmd/psrp-client
 | `client` | High-level API: `New()`, `Connect()`, `Execute()`, `Close()` |
 | `powershell` | PSRP bridge, `WSManBackend`, `HvSocketBackend` |
 | `wsman` | WSMan client, SOAP envelope builder, operations |
-<!-- markdownlint-disable MD013 -->
-| `wsman/auth` | Authentication: `BasicAuth`, `NTLMAuth`, `NegotiateAuth`, `PureKerberosProvider` |
-<!-- markdownlint-enable MD013 -->
+| `wsman/auth` | Basic, NTLM, Negotiate and Kerberos authentication |
 | `wsman/transport` | HTTP/TLS transport layer |
 | `hvsock` | Hyper-V Socket connectivity (Windows only) |
 | `winrs` | Windows Remote Shell (cmd.exe) support |
 
 ## File Transfer
 
-The client includes optimized file transfer capabilities:
+The client supports staged file transfers. Defaults are 256 KiB chunks for
+WSMan and 1 MiB for HvSocket. Uploads use 4 WSMan or 2 HvSocket workers by
+default. Downloads use 1. Downloaded local files are staged and size-checked
+before publication. `-verify` adds SHA-256 verification. Staging does not
+guarantee atomicity on every filesystem or prevent concurrent remote changes.
 
-- **Streaming Transfer**: Uses a single pipeline for high throughput (~5MB/s
-  on HvSocket), bypassing the per-chunk overhead of standard PSRP.
-- **Transport-Aware Chunking**: Automatically selects optimal chunk sizes
-  (256KB for WSMan, 1MB for HvSocket).
-- **Zero-Copy**: Minimizes memory allocations during transfer.
-- **Safety**: Use `-no-overwrite` to prevent accidental data loss.
+For this example, start with a local `src.bin` and a writable `C:\Temp`
+directory on the server. Quote the path pair so the shell passes `=>`
+literally. The upload uses 128 KiB chunks, below the 256 KiB WSMan limit.
 
-```bash
-# Upload file with safety check
-./psrp-client ... -upload src.bin -dest C:\dst.bin -no-overwrite
+```sh
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -copy 'src.bin=>C:\Temp\dst.bin' -chunk-size 131072 -no-overwrite
 
-# Manually tune chunk size
-./psrp-client ... -upload src.bin -dest C:\dst.bin -chunk-size 1MB
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -fetch 'C:\Temp\dst.bin=>dst.bin' -verify -no-overwrite
 ```
-
-### CLI Flags for File Transfer
-
-| Flag | Description | Default |
-| ---- | ----------- | ------- |
-| `-upload` | Local path to file to upload | - |
-| `-dest` | Remote destination path | - |
-| `-no-overwrite` | Fail if destination file exists | `false` |
-| `-chunk-size` | Transfer chunk size (e.g. `256KB`, `1MB`) | Auto |
 
 ## WinRS (Windows Remote Shell)
 
-For simple cmd.exe commands, use WinRS instead of PowerShell for faster execution:
+For `cmd.exe` commands over WSMan, `-cmd` selects WinRS and `-script`
+supplies the command. The client runs it through `cmd.exe /c`.
 
-```bash
-# CLI - Run cmd.exe command
-./psrp-client -server host -user admin -tls -cmd "dir C:\\"
-
-# Compare output format (raw stdout vs PowerShell objects)
-./psrp-client ... -cmd "whoami"    # Fast, raw output
-./psrp-client ... -script "whoami" # Rich PowerShell objects
+```sh
+./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
+    -cmd -script 'dir /b C:\Windows'
 ```
+
+A Go client that only needs WinRS can call `ConnectWSManOnly` without
+opening a PowerShell runspace.
 
 ```go
-// Go API
+if err := c.ConnectWSManOnly(ctx); err != nil {
+    return err
+}
 result, err := c.ExecuteCmd(ctx, "dir /b C:\\Windows")
 if err != nil {
-    log.Fatal(err)
+    return err
 }
-fmt.Println(result.Stdout)    // Raw string output
-fmt.Println(result.ExitCode)  // Process exit code
+fmt.Print(result.Stdout)
+if result.ExitCode != 0 {
+    return fmt.Errorf("dir exited with %d: %s", result.ExitCode, result.Stderr)
+}
 ```
-
-WinRS is faster for basic commands as it avoids PSRP protocol overhead.
 
 ## Configuration
 
 ### WinRM Server Setup
 
-On the target Windows server, enable WinRM:
+On the target Windows server, check the listeners from an elevated
+PowerShell session.
 
 ```powershell
-# Enable WinRM (run as Administrator)
-Enable-PSRemoting -Force
-
-# For HTTPS, create and configure a certificate
-# (Required for production)
-
-# For testing with HTTP (not recommended for production)
-winrm set winrm/config/service '@{AllowUnencrypted="true"}'
-winrm set winrm/config/service/auth '@{Basic="true"}'
+winrm enumerate winrm/config/listener
 ```
 
-### Firewall
+If remoting is disabled, an administrator can enable it with
+`Enable-PSRemoting -Force`. This changes the server's remoting and firewall
+settings. The client's default HTTPS connection requires a separate HTTPS
+listener on port 5986 with a trusted certificate matching the server
+hostname.
 
-Ensure these ports are open:
+Keep unencrypted traffic disabled.
+Only enable port 5985 when using Kerberos with message protection.
 
-- **5985** - HTTP
-- **5986** - HTTPS
+### Tests
+
+From the repository root, leave `PSRP_LIVE_INTEGRATION` unset to run
+these checks without access to a remote server.
+
+```sh
+go test ./...
+go test -tags=integration ./...
+```
+
+The second command includes the integration tests. For a dedicated
+test environment, set `PSRP_LIVE_INTEGRATION=1`, `PSRP_TEST_USER` and
+`PSRP_PASSWORD` from your secret store. Set `PSRP_TEST_SERVER` for WinRM with
+verified HTTPS, or `PSRP_TEST_VMID` and optionally `PSRP_TEST_DOMAIN` for
+PowerShell Direct on Windows. Only set `PSRP_MANUAL_RESTART=1` when planning
+a manual WinRM service restart on that test server.
 
 ## Error Handling
 
@@ -587,11 +745,9 @@ Ensure these ports are open:
 result, err := c.Execute(ctx, "Get-Process -Name nonexistent")
 if err != nil {
     if errors.Is(err, client.ErrNotConnected) {
-        // Handle reconnection or simple error
-        log.Fatal("Client disconnected, please call Connect() first")
+        return fmt.Errorf("connect before running a command: %w", err)
     }
-    // Connection or protocol error
-    log.Fatal(err)
+    return err
 }
 
 if result.HadErrors {

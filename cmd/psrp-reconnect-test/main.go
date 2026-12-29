@@ -6,8 +6,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/smnsjas/go-psrp/client"
@@ -15,55 +18,84 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() (status int) {
 	server := flag.String("server", "", "Remote server hostname")
 	username := flag.String("user", "", "Username (user@domain)")
 	password := flag.String("pass", "", "Password (optional, will prompt if missing)")
-	useTLS := flag.Bool("tls", false, "Use HTTPS")
+	useTLS := flag.Bool("tls", true, "Use HTTPS")
 	insecure := flag.Bool("insecure", false, "Skip TLS verification")
-	ntlm := flag.Bool("ntlm", false, "Force NTLM auth (deprecated flag, ignoring)")
+	ntlm := flag.Bool("ntlm", false, "Use NTLM authentication")
+	domain := flag.String("domain", "", "Domain for NTLM authentication")
 
 	flag.Parse()
 
 	if *server == "" || *username == "" {
-		fmt.Println("Usage: go run main.go -server <host> -user <user> [options]")
+		fmt.Fprintln(os.Stderr, "Usage: psrp-reconnect-test -server <host> -user <user> [options]")
 		flag.PrintDefaults()
-		os.Exit(1)
+		return 2
 	}
 
-	pass := getPassword(*password)
+	pass, err := getPassword(*password)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Read password: %v\n", err)
+		return 1
+	}
 
 	cfg := client.DefaultConfig()
 	cfg.Username = *username
 	cfg.Password = pass
+	cfg.Domain = *domain
 	cfg.UseTLS = *useTLS
 	cfg.InsecureSkipVerify = *insecure
-	_ = ntlm // Ignored
-
-	if *useTLS {
-		cfg.Port = 5986
+	if *ntlm {
+		cfg.AuthType = client.AuthNTLM
 	}
 
 	fmt.Printf("Creating client to %s...\n", *server)
 	c, err := client.New(*server, cfg)
 	if err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "Create client: %v\n", err)
+		return 1
 	}
 
-	// 1. Connect
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		fmt.Println("Closing session...")
+		if err := c.Close(cleanup); err != nil {
+			fmt.Fprintf(os.Stderr, "Close: %v\n", err)
+			status = 1
+		}
+		if status == 0 {
+			fmt.Println("Done.")
+		}
+	}()
+
 	fmt.Println("1. Connecting...")
-	if err := c.Connect(ctx); err != nil {
-		panic(err)
+	connect, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	err = c.Connect(connect)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Connect: %v\n", err)
+		return 1
 	}
 	fmt.Printf("   Connected! ShellID: %s\n", c.ShellID())
 
+	return runReconnectCycle(ctx, c, cfg.Timeout)
+}
+
+func runReconnectCycle(ctx context.Context, c *client.Client, timeout time.Duration) int {
 	// 2. Execute Command
 	fmt.Println("2. Executing 'Get-Date'...")
-	res, err := c.Execute(ctx, "Get-Date")
-	if err != nil {
-		panic(err)
+	if err := executeDate(ctx, c); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
-	fmt.Printf("   Output: %v\n", strings.TrimSpace(fmt.Sprint(res.Output...)))
 
 	// Save ShellID
 	shellID := c.ShellID()
@@ -71,56 +103,68 @@ func main() {
 	// 3. Disconnect
 	fmt.Println("3. Disconnecting...")
 	if err := c.Disconnect(ctx); err != nil {
-		panic(err)
+		fmt.Fprintf(os.Stderr, "Disconnect: %v\n", err)
+		return 1
 	}
 	if c.IsConnected() {
-		panic("Client reported connected after disconnect!")
+		fmt.Fprintln(os.Stderr, "Client reported connected after disconnect")
+		return 1
 	}
 	fmt.Println("   Disconnected successfully.")
 
 	// 4. Wait
 	fmt.Println("4. Waiting 2 seconds...")
-	time.Sleep(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		fmt.Fprintln(os.Stderr, ctx.Err())
+		return 1
+	case <-timer.C:
+	}
 
 	// 5. Reconnect
 	fmt.Printf("5. Reconnecting to ShellID: %s...\n", shellID)
-	// Create a NEW client instance or reuse?
-	// The Reconnect method is on the Client struct.
-	// We can reuse the existing 'c' if it supports state reset, or we can create new one.
-	// The user request often implies "I lost connection, I make new client and reconnect".
-	// Let's try reusing 'c' first as that's what `Reconnect` on `Client` implies.
-
-	if err := c.Reconnect(ctx, shellID); err != nil {
-		panic(fmt.Errorf("reconnect failed: %w", err))
+	reconnect, cancel := context.WithTimeout(ctx, timeout)
+	err := c.Reconnect(reconnect, shellID)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Reconnect: %v\n", err)
+		return 1
 	}
 	fmt.Println("   Reconnected!")
 
 	// 6. Execute Command again
 	fmt.Println("6. Executing 'Get-Date' again...")
-	res, err = c.Execute(ctx, "Get-Date")
+	if err := executeDate(ctx, c); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func executeDate(ctx context.Context, c *client.Client) error {
+	res, err := c.Execute(ctx, "Get-Date")
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("execute Get-Date: %w", err)
+	}
+	if res == nil || res.HadErrors || len(res.Output) == 0 {
+		return fmt.Errorf("Get-Date failed or returned no output")
 	}
 	fmt.Printf("   Output: %v\n", strings.TrimSpace(fmt.Sprint(res.Output...)))
-
-	// 7. Close
-	fmt.Println("7. Closing...")
-	if err := c.Close(ctx); err != nil {
-		panic(err)
-	}
-	fmt.Println("Done.")
+	return nil
 }
 
 // getPassword returns password from flag, env var, or prompts for it.
-func getPassword(flagValue string) string {
+func getPassword(flagValue string) (string, error) {
 	// 1. Check flag
 	if flagValue != "" {
-		return flagValue
+		return flagValue, nil
 	}
 
 	// 2. Check environment variable
 	if envPass := os.Getenv("PSRP_PASSWORD"); envPass != "" {
-		return envPass
+		return envPass, nil
 	}
 
 	// 3. Prompt for password (hide input if terminal)
@@ -132,17 +176,14 @@ func getPassword(flagValue string) string {
 		// Terminal: read password without echo
 		passBytes, err := term.ReadPassword(fd)
 		fmt.Fprintln(os.Stderr) // newline after password
-		if err != nil {
-			return ""
-		}
-		return string(passBytes)
+		return string(passBytes), err
 	}
 
 	// Not a terminal (piped input): read line
 	reader := bufio.NewReader(os.Stdin)
 	line, err := reader.ReadString('\n')
-	if err != nil {
-		return ""
+	if err != nil && (err != io.EOF || line == "") {
+		return "", err
 	}
-	return strings.TrimSpace(line)
+	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
 }

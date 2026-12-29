@@ -1,0 +1,309 @@
+package powershell
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/outofproc"
+	"github.com/smnsjas/go-psrpcore/pipeline"
+)
+
+func TestHvAdapterBackpressureWithoutClientDataAck(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = server.Close() })
+	adapter := newHvOutOfProcAdapter(client, time.Second, 8)
+	t.Cleanup(func() { _ = adapter.Close() })
+	peer := outofproc.NewTransportFromReadWriter(server)
+	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SendData(outofproc.NullGUID, []byte("first!")); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SendData(outofproc.NullGUID, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := server.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if packet, err := peer.ReceivePacket(); err == nil {
+		t.Fatalf("unexpected client acknowledgment: %v", packet.Type)
+	} else {
+		var timeout net.Error
+		if !errors.As(err, &timeout) || !timeout.Timeout() {
+			t.Fatalf("expected no outbound packet, got %v", err)
+		}
+	}
+	// A third write must wait until the queued first packet is consumed.
+	if err := server.SetWriteDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SendData(outofproc.NullGUID, []byte("third")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("full queue did not apply backpressure: %v", err)
+	}
+	if err := server.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 6)
+	if _, err := io.ReadFull(adapter, buf); err != nil || string(buf) != "first!" {
+		t.Fatalf("first packet: %q, %v", buf, err)
+	}
+	if _, err := io.ReadFull(adapter, buf); err != nil || string(buf) != "second" {
+		t.Fatalf("second packet: %q, %v", buf, err)
+	}
+}
+
+func TestHvAdapterCloseInterruptsSocketRead(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = server.Close() }()
+	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := adapter.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- adapter.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("closing the adapter did not interrupt the physical read")
+	}
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("adapter read appeared to succeed after close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("adapter read did not stop")
+	}
+}
+
+func TestHvAdapterReadContextCancelsDuringHandshake(t *testing.T) {
+	client, server := net.Pipe()
+	defer func() { _ = server.Close() }()
+	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	defer func() { _ = adapter.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	result := make(chan error, 1)
+	go func() {
+		_, err := adapter.ReadContext(ctx, make([]byte, 1))
+		result <- err
+	}()
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handshake read returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handshake read did not cancel")
+	}
+}
+
+func TestHvPacketFramingBoundsIncompleteData(t *testing.T) {
+	framing := &hvPacketReadWriter{r: strings.NewReader("<Data>" + strings.Repeat("a", maxHvPacketBytes))}
+	if _, err := framing.Read(make([]byte, 10)); err == nil {
+		t.Fatal("oversized partial frame was accepted")
+	}
+	framing = &hvPacketReadWriter{r: strings.NewReader("<Data>abc")}
+	if _, err := io.ReadAll(framing); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("unfinished packet returned %v", err)
+	}
+	framing = &hvPacketReadWriter{r: io.MultiReader(
+		strings.NewReader("<Da"), strings.NewReader("ta>abc</Data><CommandAck />"),
+	)}
+	data, err := io.ReadAll(framing)
+	if err != nil || !bytes.Equal(data, []byte("<Data>abc</Data>\n<CommandAck />\n")) {
+		t.Fatalf("unexpected framing output %q, %v", data, err)
+	}
+}
+
+func TestHvStopTargetsAbortedCommandAndWaitsForItsAcknowledgment(t *testing.T) {
+	adapter, peer, _ := newHvStopFixture(t)
+	pl := pipeline.NewWithID(nil, uuid.New(), uuid.New())
+	pl.Cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	result := make(chan error, 1)
+	go func() { result <- adapter.stopFailedPipeline(ctx, pl, func() bool { return true }) }()
+	packet, err := peer.ReceivePacket()
+	if err != nil || packet.Type != outofproc.PacketTypeSignal || packet.PSGuid != pl.ID() {
+		t.Fatalf("signal packet = %v, error = %v", packet, err)
+	}
+	if err := peer.SendSignalAck(uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("cleanup accepted an acknowledgment for a different pipeline: %v", err)
+	default:
+	}
+	if err := peer.SendSignalAck(pl.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("cleanup after SignalAck: %v", err)
+	}
+}
+
+func TestHvStopSkipsTerminalOrInactiveCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name, state    string
+		active, closed bool
+	}{
+		{name: "completed", state: "4", active: true},
+		{name: "stopped", state: "3", active: true},
+		{name: "server failed", state: "5", active: true},
+		{name: "detached"},
+		{name: "closed connection", active: true, closed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter, peer, socket := newHvStopFixture(t)
+			pl := pipeline.NewWithID(nil, uuid.New(), uuid.New())
+			if tc.state != "" {
+				msg := &messages.Message{Type: messages.MessageTypePipelineState, Data: []byte("<I32>" + tc.state + "</I32>")}
+				if err := pl.HandleMessage(msg); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				pl.Fail(errors.New("locally aborted command"))
+			}
+			if tc.closed {
+				if err := adapter.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := adapter.stopFailedPipeline(t.Context(), pl, func() bool { return tc.active }); err != nil {
+				t.Fatal(err)
+			}
+			_ = socket.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+			if packet, err := peer.ReceivePacket(); err == nil {
+				t.Fatalf("unexpected packet for inactive command: %s", packet.Type)
+			}
+		})
+	}
+}
+
+func TestHvStopRechecksAttachmentAfterWriteQueue(t *testing.T) {
+	adapter, peer, socket := newHvStopFixture(t)
+	pl := pipeline.NewWithID(nil, uuid.New(), uuid.New())
+	pl.Cancel()
+	var attached atomic.Bool
+	attached.Store(true)
+	started := make(chan struct{}, 1)
+	active := func() bool {
+		value := attached.Load()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		return value
+	}
+	adapter.writeSlot <- struct{}{}
+	result := make(chan error, 1)
+	go func() { result <- adapter.stopFailedPipeline(t.Context(), pl, active) }()
+	<-started
+	attached.Store(false)
+	<-adapter.writeSlot
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	_ = socket.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+	if packet, err := peer.ReceivePacket(); err == nil {
+		t.Fatalf("stop queued before detach wrote a %s packet after detach", packet.Type)
+	}
+}
+
+func TestHvStopDeadlineBoundsBothQueuedAndBlockedWrites(t *testing.T) {
+	for _, queue := range []bool{false, true} {
+		adapter, _, _ := newHvStopFixture(t)
+		if queue {
+			adapter.writeSlot <- struct{}{}
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		result := make(chan error, 1)
+		go func() { result <- adapter.signalAndWait(ctx, uuid.New(), func() bool { return true }) }()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("queued=%t bounded write returned %v", queue, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("queued=%t signal write exceeded its deadline", queue)
+		}
+		cancel()
+		if queue {
+			<-adapter.writeSlot
+		}
+	}
+}
+
+func TestHvStopDeadlineBoundsWaitForAcknowledgment(t *testing.T) {
+	adapter, peer, _ := newHvStopFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- adapter.signalAndWait(ctx, uuid.New(), func() bool { return true }) }()
+	packet, err := peer.ReceivePacket()
+	if err != nil || packet.Type != outofproc.PacketTypeSignal {
+		t.Fatalf("signal packet = %v, error = %v", packet, err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("missing acknowledgment returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing acknowledgment stranded cleanup")
+	}
+}
+
+func TestHvPacketTraceExcludesPayload(t *testing.T) {
+	const canary = "fixture-script-canary"
+	encoded := base64.StdEncoding.EncodeToString([]byte(canary))
+	var logs bytes.Buffer
+	originalTrace, originalOutput := hvTrace, log.Writer()
+	hvTrace = true
+	log.SetOutput(&logs)
+	t.Cleanup(func() {
+		hvTrace = originalTrace
+		log.SetOutput(originalOutput)
+	})
+	frame := &hvPacketReadWriter{r: strings.NewReader("<Data>" + encoded + "</Data>")}
+	if _, err := io.ReadAll(frame); err != nil {
+		t.Fatal(err)
+	}
+	if result := logs.String(); !strings.Contains(result, "packet data=true bytes=") ||
+		strings.Contains(result, canary) || strings.Contains(result, encoded) {
+		t.Fatal("HvSocket trace did not contain only packet metadata")
+	}
+}
+
+func newHvStopFixture(t *testing.T) (*hvOutOfProcAdapter, *outofproc.Transport, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { _ = server.Close() })
+	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	t.Cleanup(func() { _ = adapter.Close() })
+	return adapter, outofproc.NewTransportFromReadWriter(server), server
+}

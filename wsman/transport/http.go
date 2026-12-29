@@ -7,16 +7,36 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // ErrUnauthorized is returned when the server responds with 401 Unauthorized.
 // Use errors.Is(err, ErrUnauthorized) to check for authentication failures.
 var ErrUnauthorized = errors.New("transport: authentication failed (401 Unauthorized)")
+
+// ErrResponseTooLarge indicates that a WSMan response exceeded its size limit.
+var ErrResponseTooLarge = errors.New("transport: response body exceeds size limit")
+
+// HTTPStatusError is a response status outside the successful HTTP range.
+// Its message excludes the server-supplied body.
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("transport: HTTP %d %s", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+func (e *HTTPStatusError) Is(target error) bool {
+	return target == ErrUnauthorized && e.StatusCode == http.StatusUnauthorized
+}
 
 const (
 	// ContentTypeSOAP is the content type for SOAP 1.2 messages.
@@ -25,49 +45,38 @@ const (
 	// DefaultTimeout is the default HTTP request timeout.
 	DefaultTimeout = 60 * time.Second
 
-	// defaultBufferSize is the initial size for pooled buffers.
-	defaultBufferSize = 32 * 1024 // 32KB
-)
+	// MaxWireResponseSize bounds the encrypted response envelope before decoding.
+	MaxWireResponseSize = 20 << 20
 
-// bufferPool is a pool of reusable bytes.Buffer to reduce allocations.
-var bufferPool = sync.Pool{
-	New: func() interface{} {
-		return bytes.NewBuffer(make([]byte, 0, defaultBufferSize))
-	},
-}
+	// MaxEnvelopeSize bounds the response SOAP envelope after decoding.
+	MaxEnvelopeSize = 16 << 20
+)
 
 var insecureSkipVerifyWarnOnce sync.Once
 
-// getBuffer returns a buffer from the pool.
-func getBuffer() *bytes.Buffer {
-	return bufferPool.Get().(*bytes.Buffer)
-}
-
-// putBuffer returns a buffer to the pool after resetting it.
-func putBuffer(buf *bytes.Buffer) {
-	buf.Reset()
-	bufferPool.Put(buf)
-}
-
-// readAllPooled reads from r using a pooled buffer and returns a copy of the data.
-func readAllPooled(r io.Reader) ([]byte, error) {
-	buf := getBuffer()
-	defer putBuffer(buf)
-
-	_, err := buf.ReadFrom(r)
+// ReadResponseBody reads at most limit+1 bytes to detect oversized responses.
+// The caller owns resp.Body.
+func ReadResponseBody(resp *http.Response, limit int64) ([]byte, error) {
+	if resp.ContentLength > limit {
+		return nil, ErrResponseTooLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
 	}
-
-	// Return a copy since buf will be reused
-	result := make([]byte, buf.Len())
-	copy(result, buf.Bytes())
-	return result, nil
+	if int64(len(body)) > limit {
+		return nil, ErrResponseTooLarge
+	}
+	return body, nil
 }
 
 // HTTPTransport handles HTTP/HTTPS communication for WSMan.
 type HTTPTransport struct {
-	client *http.Client
+	client    *http.Client
+	proxyErr  error
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // HTTPTransportOption configures an HTTPTransport.
@@ -78,7 +87,11 @@ func NewHTTPTransport(opts ...HTTPTransportOption) *HTTPTransport {
 	t := &HTTPTransport{
 		client: &http.Client{
 			Timeout: DefaultTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
 				TLSClientConfig: &tls.Config{
 					// MinVersion: TLS 1.2 for compatibility with older Windows servers
 					// MaxVersion: Not set - allows TLS 1.3 (Go default)
@@ -90,7 +103,6 @@ func NewHTTPTransport(opts ...HTTPTransportOption) *HTTPTransport {
 				DisableKeepAlives: false,
 				// Disable HTTP/2 - SPNEGO/Kerberos auth can have issues with HTTP/2 multiplexing
 				ForceAttemptHTTP2: false,
-				// Increase connection limits for concurrent command execution
 				// Increase connection limits for concurrent command execution
 				// We need enough connections to support high concurrency (e.g. 50 threads)
 				MaxIdleConns:        100,
@@ -131,7 +143,7 @@ func WithInsecureSkipVerify(skip bool) HTTPTransportOption {
 				MinVersion: tls.VersionTLS12,
 			}
 		}
-		transport.TLSClientConfig.InsecureSkipVerify = skip
+		transport.TLSClientConfig.InsecureSkipVerify = skip // #nosec G402 -- explicit opt-in testing option, warned at configuration time
 	}
 }
 
@@ -155,26 +167,46 @@ func WithTLSConfig(cfg *tls.Config) HTTPTransportOption {
 //   - "direct": bypasses proxy entirely (ignores environment variables)
 func WithProxy(proxyURL string) HTTPTransportOption {
 	return func(t *HTTPTransport) {
-		transport := t.ensureHTTPTransport()
-
-		if proxyURL == "" {
-			// Use default behavior (respects environment variables)
-			return
-		}
-
-		if proxyURL == "direct" {
-			// Bypass proxy entirely
-			transport.Proxy = nil
-			return
-		}
-
-		parsed, err := url.Parse(proxyURL)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "WARNING: invalid proxy URL %q, ignoring: %v\n", proxyURL, err)
-			return
-		}
-		transport.Proxy = http.ProxyURL(parsed)
+		t.ensureHTTPTransport().Proxy, t.proxyErr = proxyFunc(proxyURL)
 	}
+}
+
+// ValidateProxyURL checks whether a URL is supported by WithProxy.
+func ValidateProxyURL(proxyURL string) error {
+	_, err := proxyFunc(proxyURL)
+	return err
+}
+
+func proxyFunc(proxyURL string) (func(*http.Request) (*url.URL, error), error) {
+	switch proxyURL {
+	case "":
+		return http.ProxyFromEnvironment, nil
+	case "direct":
+		return nil, nil
+	}
+
+	parsed, err := parseProxyOrigin(proxyURL)
+	if err != nil {
+		return nil, err
+	}
+	return http.ProxyURL(parsed), nil
+}
+
+func parseProxyOrigin(proxyURL string) (*url.URL, error) {
+	invalid := errors.New("transport: invalid proxy URL, expected an HTTP or HTTPS proxy origin")
+	parsed, err := url.Parse(proxyURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" || (parsed.Path != "" && parsed.Path != "/") ||
+		parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, invalid
+	}
+	if port := parsed.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, invalid
+		}
+	}
+	return parsed, nil
 }
 
 // ensureHTTPTransport ensures the client has an *http.Transport.
@@ -192,6 +224,12 @@ func (t *HTTPTransport) ensureHTTPTransport() *http.Transport {
 
 // Post sends a SOAP request and returns the response body.
 func (t *HTTPTransport) Post(ctx context.Context, url string, body []byte) ([]byte, error) {
+	if t.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	if t.proxyErr != nil {
+		return nil, t.proxyErr
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("transport: failed to create request: %w", err)
@@ -203,27 +241,19 @@ func (t *HTTPTransport) Post(ctx context.Context, url string, body []byte) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("transport: request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	respBody, err := readAllPooled(resp.Body)
+	status := resp.StatusCode
+	if status < 200 || (status >= 300 && status < 400) ||
+		status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return nil, &HTTPStatusError{StatusCode: status}
+	}
+	respBody, err := ReadResponseBody(resp, MaxEnvelopeSize)
 	if err != nil {
 		return nil, fmt.Errorf("transport: failed to read response: %w", err)
 	}
-
-	// Check HTTP status code
-	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, ErrUnauthorized
-	}
-	if resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("transport: access denied (403 Forbidden)")
-	}
-	if resp.StatusCode >= 400 {
-		// Include response body in error for debugging
-		bodyPreview := string(respBody)
-		if len(bodyPreview) > 3000 {
-			bodyPreview = bodyPreview[:3000] + "..."
-		}
-		return nil, fmt.Errorf("transport: HTTP %d: %s", resp.StatusCode, bodyPreview)
+	if status >= 400 {
+		return respBody, &HTTPStatusError{StatusCode: status}
 	}
 
 	return respBody, nil
@@ -238,4 +268,22 @@ func (t *HTTPTransport) Client() *http.Client {
 // This is useful to force a fresh NTLM handshake for subsequent requests.
 func (t *HTTPTransport) CloseIdleConnections() {
 	t.client.CloseIdleConnections()
+}
+
+// StopRequests permanently rejects new requests without releasing resources
+// that an in-flight authentication exchange may still be using.
+func (t *HTTPTransport) StopRequests() {
+	t.closed.Store(true)
+}
+
+// Close closes idle connections and releases resources owned by authentication.
+func (t *HTTPTransport) Close() error {
+	t.closeOnce.Do(func() {
+		t.StopRequests()
+		if closer, ok := t.client.Transport.(io.Closer); ok {
+			t.closeErr = closer.Close()
+		}
+		t.CloseIdleConnections()
+	})
+	return t.closeErr
 }

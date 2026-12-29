@@ -44,7 +44,9 @@ func TestCircuitBreaker_StateTransitions(t *testing.T) {
 	}
 
 	// 4. Failure 2 (Threshold reached)
-	err = cb.Execute(func() error { return dummyErr })
+	if err = cb.Execute(func() error { return dummyErr }); err != dummyErr {
+		t.Fatal(err)
+	}
 	if state := cb.State(); state != StateOpen {
 		t.Errorf("After 2 failures state = %v, want Open", state)
 	}
@@ -89,7 +91,7 @@ func TestCircuitBreaker_HalfOpenFailure(t *testing.T) {
 	cb.clock = mc // Inject mock clock
 
 	// 1. Trip breaker
-	cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
 	if cb.State() != StateOpen {
 		t.Fatalf("Failed to open breaker")
 	}
@@ -128,7 +130,7 @@ func TestCircuitBreaker_Disabled(t *testing.T) {
 
 	// Should never open
 	for i := 0; i < 10; i++ {
-		cb.Execute(func() error { return errors.New("fail") })
+		_ = cb.Execute(func() error { return errors.New("fail") })
 	}
 	if cb.State() != StateClosed {
 		t.Errorf("Disabled breaker opened")
@@ -149,8 +151,8 @@ func TestCircuitBreaker_Concurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			cb.Execute(func() error { return nil })
-			cb.Execute(func() error { return errors.New("fail") })
+			_ = cb.Execute(func() error { return nil })
+			_ = cb.Execute(func() error { return errors.New("fail") })
 		}()
 	}
 	wg.Wait()
@@ -195,8 +197,8 @@ func TestCircuitBreaker_EventCallbacks(t *testing.T) {
 	cb.clock = mc
 
 	// 1. Two failures -> Open
-	cb.Execute(func() error { return errors.New("fail") })
-	cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
 
 	// Wait for async callbacks
 	time.Sleep(10 * time.Millisecond)
@@ -212,7 +214,7 @@ func TestCircuitBreaker_EventCallbacks(t *testing.T) {
 
 	// 2. Advance time -> Half-Open
 	mc.Advance(150 * time.Millisecond)
-	cb.Execute(func() error { return nil }) // Probe succeeds -> Closed
+	_ = cb.Execute(func() error { return nil }) // Probe succeeds -> Closed
 
 	// Wait for async callbacks
 	time.Sleep(10 * time.Millisecond)
@@ -245,7 +247,7 @@ func TestCircuitBreaker_SuccessThreshold(t *testing.T) {
 	cb.clock = mc
 
 	// 1. Trip breaker
-	cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
 	if cb.State() != StateOpen {
 		t.Fatalf("Failed to open breaker")
 	}
@@ -254,19 +256,19 @@ func TestCircuitBreaker_SuccessThreshold(t *testing.T) {
 	mc.Advance(150 * time.Millisecond)
 
 	// 3. First success - should stay Half-Open
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 	if cb.State() != StateHalfOpen {
 		t.Errorf("After 1 success state = %v, want Half-Open", cb.State())
 	}
 
 	// 4. Second success - should stay Half-Open
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 	if cb.State() != StateHalfOpen {
 		t.Errorf("After 2 successes state = %v, want Half-Open", cb.State())
 	}
 
 	// 5. Third success - NOW should close
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 	if cb.State() != StateClosed {
 		t.Errorf("After 3 successes state = %v, want Closed", cb.State())
 	}
@@ -286,20 +288,20 @@ func TestCircuitBreaker_SuccessThreshold_Reset(t *testing.T) {
 	cb.clock = mc
 
 	// Trip breaker
-	cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
 
 	// Advance time past timeout
 	mc.Advance(150 * time.Millisecond)
 
 	// Two successes
-	cb.Execute(func() error { return nil })
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 	if cb.State() != StateHalfOpen {
 		t.Errorf("After 2 successes state = %v, want Half-Open", cb.State())
 	}
 
 	// Failure resets counter and goes back to Open
-	cb.Execute(func() error { return errors.New("fail") })
+	_ = cb.Execute(func() error { return errors.New("fail") })
 	if cb.State() != StateOpen {
 		t.Errorf("After failure in half-open state = %v, want Open", cb.State())
 	}
@@ -308,9 +310,9 @@ func TestCircuitBreaker_SuccessThreshold_Reset(t *testing.T) {
 	mc.Advance(150 * time.Millisecond)
 
 	// Now need 3 fresh successes
-	cb.Execute(func() error { return nil })
-	cb.Execute(func() error { return nil })
-	cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
+	_ = cb.Execute(func() error { return nil })
 	if cb.State() != StateClosed {
 		t.Errorf("After 3 fresh successes state = %v, want Closed", cb.State())
 	}

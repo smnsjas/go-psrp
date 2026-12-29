@@ -142,7 +142,7 @@ func TestClient_Unsubscribe(t *testing.T) {
 
 			return &http.Response{
 				StatusCode: 200,
-				Body:       io.NopCloser(strings.NewReader(`<s:Envelope/>`)), // Empty body OK for Unsubscribe response usually
+				Body:       io.NopCloser(strings.NewReader("")), // Empty body OK for Unsubscribe response usually
 			}, nil
 		},
 	}

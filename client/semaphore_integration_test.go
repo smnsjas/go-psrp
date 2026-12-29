@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -19,13 +20,14 @@ func TestIntegration_SemaphoreConcurrency(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxRunspaces = maxRunspaces
 	cfg.MaxQueueSize = 100
-	cfg.Username = "user"
-	cfg.Password = "pass"
+	cfg.AuthType = AuthBasic
+	cfg.Username = testUsername
+	cfg.Password = testPassword
 
 	mockBackend := &MockBackend{
 		PrepareFunc: func(ctx context.Context, p *pipeline.Pipeline, payload string) (io.Reader, func(), error) {
-			// Return dummy reader/success
-			return strings.NewReader(""), func() {}, nil
+			reader, writer := io.Pipe()
+			return reader, func() { _ = reader.Close(); _ = writer.Close() }, nil
 		},
 	}
 	c, err := New("localhost", cfg)
@@ -58,17 +60,42 @@ func TestIntegration_SemaphoreConcurrency(t *testing.T) {
 		streams[i] = stream
 	}
 
-	// 3. Try to acquire one more - should fail (timeout)
-	// We run this in a goroutine to ensure we don't block main test forever if bug
+	assertPoolAtCapacity(t, c)
+
+	streams[0].Cancel()
+	if err := streams[0].Wait(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled stream: %v", err)
+	}
+
+	// Verify stats
+	active, _, _ := c.semaphore.Stats()
+	if active != maxRunspaces-1 {
+		t.Errorf("Expected %d active, got %d", maxRunspaces-1, active)
+	}
+
+	// Now should succeed
+	stream3, err := c.ExecuteStream(ctx, "echo retry")
+	if err != nil {
+		t.Fatalf("ExecuteStream retry failed: %v", err)
+	}
+
+	if err := streams[0].Wait(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("repeat Wait: %v", err)
+	}
+	if n, _, _ := c.semaphore.Stats(); n != 2 {
+		t.Fatalf("second Wait released another command's permit: %d", n)
+	}
+	for _, sr := range []*StreamResult{streams[1], stream3} {
+		sr.Cancel()
+		_ = sr.Wait()
+	}
+}
+
+func assertPoolAtCapacity(t *testing.T, c *Client) {
+	t.Helper()
 	doneCh := make(chan error, 1)
 	go func() {
-		// Use a context that allows enough time for Acquire timeout (500ms) to trigger?
-		// Acquire uses its own timeout logic (c.config.Timeout? No, semaphore has internal timeout)
-		// logic: newPoolSemaphore(..., timeout)
-		// We set it to 500ms.
-
-		// If we pass a shorter context, it should fail with context deadline.
-		// If we pass longer context, it should fail with ErrAcquireTimeout.
+		// The caller deadline expires before the semaphore acquire timeout.
 		ctxShort, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
 
@@ -86,37 +113,5 @@ func TestIntegration_SemaphoreConcurrency(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("ExecuteStream timed out waiting for semaphore result")
-	}
-
-	// 4. Close one stream and retry
-	// Note: Since DummyReadWriter blocks indefinitely and doesn't process Cancel messages,
-	// stream.Wait() will hang. We simulate the cleanup manually for the test.
-	// In a real scenario, the server would respond to Cancel/Close or disconnect.
-
-	// Manually release usage for stream 0
-	streams[0].cleanup()
-
-	// Give it a moment to release
-	time.Sleep(50 * time.Millisecond)
-
-	// Verify stats
-	active, _, _ := c.semaphore.Stats()
-	if active != maxRunspaces-1 {
-		t.Errorf("Expected %d active, got %d", maxRunspaces-1, active)
-	}
-
-	// Now should succeed
-	stream3, err := c.ExecuteStream(ctx, "echo retry")
-	if err != nil {
-		t.Errorf("ExecuteStream retry failed: %v", err)
-	}
-
-	// Cleanup all
-	// We call cleanup() directly because Wait() hangs
-	if stream3 != nil {
-		stream3.cleanup()
-	}
-	for i := 1; i < maxRunspaces; i++ {
-		streams[i].cleanup()
 	}
 }

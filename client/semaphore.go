@@ -70,8 +70,6 @@ func (ps *poolSemaphore) Acquire(ctx context.Context) error {
 	}
 
 	// Use a timer for the acquire timeout
-	// Note: We don't defer timer.Stop() efficiently here if we exit early via semaphore,
-	// but for simplicity it's acceptable. For high-perf, we might optimize.
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 

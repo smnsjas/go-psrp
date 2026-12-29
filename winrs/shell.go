@@ -2,8 +2,9 @@ package winrs
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
@@ -50,11 +51,11 @@ func WithNoProfile() Option {
 
 // Shell represents a WinRS cmd.exe shell session.
 type Shell struct {
-	transport Transport
-	epr       *wsman.EndpointReference
-	config    shellConfig
-	closed    bool
-	mu        sync.Mutex
+	transport      Transport
+	epr            *wsman.EndpointReference
+	gate           chan struct{}
+	closeRequested bool
+	deleted        bool
 }
 
 // NewShell creates a new WinRS shell on the remote system.
@@ -84,23 +85,35 @@ func NewShell(ctx context.Context, transport Transport, opts ...Option) (*Shell,
 		options["IdleTimeout"] = formatDuration(cfg.idleTimeout)
 	}
 
-	epr, err := transport.Create(ctx, options, "")
+	var epr *wsman.EndpointReference
+	var err error
+	if creator, ok := transport.(interface {
+		CreateWinRSShell(context.Context, map[string]string, string, map[string]string) (*wsman.EndpointReference, error)
+	}); ok {
+		epr, err = creator.CreateWinRSShell(ctx, options, cfg.workingDir, cfg.environment)
+	} else if cfg.workingDir != "" || len(cfg.environment) != 0 {
+		return nil, errors.New("winrs: transport does not support shell working directory and environment")
+	} else {
+		epr, err = transport.Create(ctx, options, "")
+	}
 	if err != nil {
 		return nil, fmt.Errorf("winrs: create shell: %w", err)
 	}
-
-	return &Shell{
-		transport: transport,
-		epr:       epr,
-		config:    cfg,
-	}, nil
+	if epr == nil {
+		return nil, errors.New("winrs: create shell returned no endpoint")
+	}
+	shell := &Shell{transport: transport, epr: epr, gate: make(chan struct{}, 1)}
+	if shell.ID() == "" {
+		return nil, errors.New("winrs: create shell returned no shell ID")
+	}
+	return shell, nil
 }
 
 // ID returns the shell ID.
 func (s *Shell) ID() string {
 	for _, sel := range s.epr.Selectors {
-		if sel.Name == "ShellId" {
-			return sel.Value
+		if strings.EqualFold(sel.Name, "ShellId") {
+			return strings.TrimSpace(sel.Value)
 		}
 	}
 	return ""
@@ -111,21 +124,40 @@ func (s *Shell) EPR() *wsman.EndpointReference {
 	return s.epr
 }
 
-// Close terminates the shell.
+// Close terminates the shell. A failed delete can be retried by calling Close again.
 func (s *Shell) Close(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
+	if err := s.acquire(ctx); err != nil {
+		return err
+	}
+	defer s.release()
+	if s.deleted {
 		return nil
 	}
-	s.closed = true
-
+	s.closeRequested = true
 	if err := s.transport.Delete(ctx, s.epr); err != nil {
-		return fmt.Errorf("winrs: close shell: %w", err)
+		var fault *wsman.Fault
+		if !errors.As(err, &fault) || !fault.IsShellNotFound() {
+			return fmt.Errorf("winrs: close shell: %w", err)
+		}
 	}
+	s.deleted = true
 	return nil
 }
+
+func (s *Shell) acquire(ctx context.Context) error {
+	select {
+	case s.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.release()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Shell) release() { <-s.gate }
 
 // formatDuration converts a time.Duration to ISO 8601 duration string (PTnS).
 func formatDuration(d time.Duration) string {

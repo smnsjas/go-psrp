@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
 
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/pipeline"
+	"github.com/smnsjas/go-psrpcore/runspace"
+	"github.com/smnsjas/go-psrpcore/serialization"
 )
 
 // StreamResult represents the streaming result of a PowerShell command execution.
 // Use Wait() to block until completion or consume channels directly.
 type StreamResult struct {
 	pipeline *pipeline.Pipeline
-	ctx      context.Context
 	cleanup  func()
 
 	// Output streams - consume these channels to get output as it arrives
@@ -24,6 +27,18 @@ type StreamResult struct {
 	Debug       <-chan *messages.Message
 	Progress    <-chan *messages.Message
 	Information <-chan *messages.Message
+}
+
+// Decode decodes one CLIXML record from this stream. Look up the key at
+// delivery time because the owning pool can negotiate it during the command.
+func (sr *StreamResult) Decode(data []byte) ([]any, error) {
+	var provider serialization.EncryptionProvider
+	if sr.pipeline != nil {
+		provider = sr.pipeline.EncryptionProvider()
+	}
+	d := serialization.NewDeserializerWithEncryption(provider)
+	defer d.Close()
+	return d.Deserialize(data)
 }
 
 // Wait blocks until the pipeline completes and returns the final error (if any).
@@ -53,60 +68,101 @@ func (c *Client) ExecuteStreamWithInput(ctx context.Context, script string) (*St
 }
 
 func (c *Client) executeStreamInternal(ctx context.Context, script string, closeInput bool) (*StreamResult, error) {
-	// Acquire semaphore first
 	c.mu.Lock()
-	if c.semaphore == nil {
+	if c.closed || !c.connected || c.needsRepair {
 		c.mu.Unlock()
+		return nil, ErrNotConnected
+	}
+	sem, session, pool := c.semaphore, c.session, c.psrpPool
+	c.operations.Add(1)
+	c.mu.Unlock()
+	if sem == nil {
+		c.operations.Done()
 		return nil, errors.New("semaphore not initialized")
 	}
-	sem := c.semaphore
-	c.mu.Unlock() // Unlock before acquire to avoid holding lock while waiting
-
+	ctx, stop := withSession(ctx, session)
+	cancel := func() { stop(); c.operations.Done() }
 	if err := sem.Acquire(ctx); err != nil {
+		cancel()
 		return nil, fmt.Errorf("pool busy: %w", err)
 	}
-
-	psrpPipeline, pipelineTransport, cleanupBackend, err := c.startPipeline(ctx, script)
+	pl, reader, cleanup, err := c.startPipeline(ctx, script)
 	if err != nil {
 		sem.Release()
+		cancel()
 		return nil, err
 	}
-
-	// Start per-pipeline receive loop (for WSMan) or use dispatch loop (for HvSocket)
-	if pipelineTransport != nil {
-		go c.runPipelineReceive(ctx, pipelineTransport, psrpPipeline)
-	}
-	// For HvSocket: dispatch loop was started in Connect()
-
+	var inputErr error
 	if closeInput {
-		// Close input for script execution
-		_ = psrpPipeline.CloseInput(ctx)
+		if inputErr = pl.CloseInput(ctx); inputErr != nil {
+			pl.Fail(fmt.Errorf("%w: close pipeline input: %w", ErrOutcomeUnknown, inputErr))
+			reader = nil
+		}
 	}
-
-	sr := &StreamResult{
-		pipeline:    psrpPipeline,
-		ctx:         ctx,
-		Output:      psrpPipeline.Output(),
-		Errors:      psrpPipeline.Error(),
-		Warnings:    psrpPipeline.Warning(),
-		Verbose:     psrpPipeline.Verbose(),
-		Debug:       psrpPipeline.Debug(),
-		Progress:    psrpPipeline.Progress(),
-		Information: psrpPipeline.Information(),
-		cleanup: func() {
-			if cleanupBackend != nil {
-				cleanupBackend()
-			}
-			sem.Release() // Release semaphore
-		},
+	join := c.receive(ctx, reader, pl, pool)
+	sr := c.watchPipeline(ctx, pl, func() {
+		stop()
+		if cleanup != nil {
+			cleanup()
+		}
+		join()
+		sem.Release()
+		c.operations.Done()
+	})
+	if inputErr != nil {
+		if terminal := sr.Wait(); terminal != nil {
+			return nil, terminal
+		}
 	}
-
 	return sr, nil
+}
+
+func withSession(ctx, session context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if session == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(session, cancel)
+	if session.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+// receive returns a join function. Cancel the operation before joining so a
+// pending WSMan long poll can return even if the pipeline was stopped locally.
+func (c *Client) receive(ctx context.Context, reader io.Reader, pl *pipeline.Pipeline, pool *runspace.Pool) func() {
+	if reader == nil {
+		return func() {}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { c.runPipelineReceive(ctx, reader, pl, pool) })
+	return wg.Wait
+}
+
+// watchPipeline gives cancellation, natural completion and repeated Wait calls
+// one cleanup owner. Termination does not rely on callers remembering to Wait.
+func (c *Client) watchPipeline(ctx context.Context, pl *pipeline.Pipeline, release func()) *StreamResult {
+	stop := context.AfterFunc(ctx, func() { pl.Fail(ctx.Err()) })
+	cleanup := sync.OnceFunc(func() { stop(); release() })
+	go func() { <-pl.Done(); cleanup() }()
+	return &StreamResult{
+		pipeline: pl, cleanup: cleanup,
+		Output: pl.Output(), Errors: pl.Error(), Warnings: pl.Warning(),
+		Verbose: pl.Verbose(), Debug: pl.Debug(), Progress: pl.Progress(), Information: pl.Information(),
+	}
 }
 
 // SendInput sends data to the pipeline input stream.
 func (sr *StreamResult) SendInput(ctx context.Context, data interface{}) error {
 	return sr.pipeline.SendInput(ctx, data)
+}
+
+// SendInputBatch sends multiple input items to the pipeline in a single
+// transport operation. Each item becomes a separate pipeline input object,
+// and the transport splits the batch to respect envelope limits.
+func (sr *StreamResult) SendInputBatch(ctx context.Context, items []interface{}) error {
+	return sr.pipeline.SendInputBatch(ctx, items)
 }
 
 // CloseInput closes the pipeline input stream.

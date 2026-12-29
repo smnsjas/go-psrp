@@ -12,7 +12,6 @@ import (
 )
 
 // mockWSManClientForPool implements PoolClient for tests.
-// mockWSManClientForPool implements PoolClient for tests.
 type mockWSManClientForPool struct {
 	createEPR    *wsman.EndpointReference
 	createErr    error
@@ -34,10 +33,14 @@ func (m *mockWSManClientForPool) Delete(_ context.Context, epr *wsman.EndpointRe
 func (m *mockWSManClientForPool) Command(
 	_ context.Context, _ *wsman.EndpointReference, _, _ string,
 ) (string, error) {
-	return "cmd-id", nil
+	return mockCommandID, nil
 }
 
 func (m *mockWSManClientForPool) Send(_ context.Context, _ *wsman.EndpointReference, _, _ string, _ []byte) error {
+	return nil
+}
+
+func (m *mockWSManClientForPool) SendMulti(_ context.Context, _ *wsman.EndpointReference, _, _ string, _ [][]byte) error {
 	return nil
 }
 
@@ -63,19 +66,10 @@ func (m *mockWSManClientForPool) Connect(_ context.Context, _ string, _ string) 
 
 func (m *mockWSManClientForPool) CloseIdleConnections() {}
 
-func dummyPoolEPR() *wsman.EndpointReference {
-	return &wsman.EndpointReference{
-		Address: "http://localhost:5985/wsman",
-		Selectors: []wsman.Selector{
-			{Name: "ShellId", Value: "test-shell-id"},
-		},
-	}
-}
-
 // TestWSManBackend_ShellID verifies shell ID is returned after init.
 func TestWSManBackend_ShellID(t *testing.T) {
 	mock := &mockWSManClientForPool{
-		createEPR: dummyPoolEPR(),
+		createEPR: dummyEPR(),
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
@@ -89,15 +83,15 @@ func TestWSManBackend_ShellID(t *testing.T) {
 // TestWSManBackend_Close verifies close calls Delete.
 func TestWSManBackend_Close(t *testing.T) {
 	mock := &mockWSManClientForPool{
-		createEPR: dummyPoolEPR(),
+		createEPR: dummyEPR(),
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
 
 	// Manually set opened state to test close
 	backend.opened = true
-	backend.epr = dummyPoolEPR()
-	backend.shellID = "test-shell-id"
+	backend.epr = dummyEPR()
+	backend.shellID = mockShellID
 
 	ctx := context.Background()
 	err := backend.Close(ctx)
@@ -108,8 +102,8 @@ func TestWSManBackend_Close(t *testing.T) {
 	if !mock.deleteCalled {
 		t.Error("Delete was not called")
 	}
-	if mock.deletedEPR.Selectors[0].Value != "test-shell-id" {
-		t.Errorf("deleted shell ID = %q, want %q", mock.deletedEPR.Selectors[0].Value, "test-shell-id")
+	if mock.deletedEPR.Selectors[0].Value != mockShellID {
+		t.Errorf("deleted shell ID = %q, want %q", mock.deletedEPR.Selectors[0].Value, mockShellID)
 	}
 }
 
@@ -153,14 +147,14 @@ func TestWSManBackend_Init_CreateError(t *testing.T) {
 // TestWSManBackend_PreparePipeline verifies command creation and cleanup.
 func TestWSManBackend_PreparePipeline(t *testing.T) {
 	mock := &mockWSManClientForPool{
-		createEPR: dummyPoolEPR(),
+		createEPR: dummyEPR(),
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
 
 	// Manually open
 	backend.opened = true
-	backend.epr = dummyPoolEPR()
+	backend.epr = dummyEPR()
 
 	// Dummy pipeline
 	pl := pipeline.New(nil, uuid.New(), "echo test")
@@ -184,14 +178,14 @@ func TestWSManBackend_PreparePipeline(t *testing.T) {
 
 func TestWSManBackend_Disconnect(t *testing.T) {
 	mock := &mockWSManClientForPool{
-		createEPR: dummyPoolEPR(),
+		createEPR: dummyEPR(),
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
 
 	// Manually open
 	backend.opened = true
-	backend.epr = dummyPoolEPR()
+	backend.epr = dummyEPR()
 
 	ctx := context.Background()
 	err := backend.Disconnect(ctx)
@@ -223,7 +217,7 @@ func TestWSManBackend_Reconnect(t *testing.T) {
 
 func TestWSManBackend_Reattach(t *testing.T) {
 	mock := &mockWSManClientForPool{
-		createEPR: dummyPoolEPR(),
+		createEPR: dummyEPR(),
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
@@ -232,15 +226,12 @@ func TestWSManBackend_Reattach(t *testing.T) {
 	pool := runspace.New(transport, uuid.New())
 
 	ctx := context.Background()
-	err := backend.Reattach(ctx, pool, "shell-id")
-	if err != nil {
-		t.Fatalf("Reattach failed: %v", err)
-	}
-
-	if !backend.opened {
-		t.Error("Backend should be opened after Reattach")
-	}
-	if backend.ShellID() != "shell-id" {
-		t.Errorf("ShellID = %s, want shell-id", backend.ShellID())
+	for range 2 {
+		if err := backend.Reattach(ctx, pool, "shell-id"); err == nil {
+			t.Fatal("empty handshake succeeded")
+		}
+		if backend.opened || backend.ShellID() != "" || backend.EPR() != nil {
+			t.Fatal("published an unverified shell")
+		}
 	}
 }

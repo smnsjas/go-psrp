@@ -2,10 +2,10 @@
 //
 // # Supported Authentication Methods
 //
-//   - Basic: HTTP Basic authentication (use only over TLS)
-//   - NTLM: NT LAN Manager authentication (via github.com/Azure/go-ntlmssp)
+//   - Basic: HTTP Basic authentication over verified HTTPS
+//   - NTLM: NT LAN Manager authentication over verified HTTPS
 //   - Kerberos: Via gokrb5 (pure Go) on all platforms, or Windows SSPI
-//   - Negotiate: SPNEGO wrapper that prefers Kerberos, falls back to NTLM
+//   - Negotiate: mutually authenticated Kerberos with connection binding
 //
 // # Platform Support
 //
@@ -21,7 +21,7 @@
 //
 //	auth := auth.NewNTLMAuth(auth.Credentials{
 //	    Username: "administrator",
-//	    Password: "password",
+//	    Password: os.Getenv("PSRP_PASSWORD"),
 //	    Domain:   "DOMAIN",
 //	})
 //
@@ -30,7 +30,7 @@
 //	provider, _ := auth.NewKerberosProvider(auth.KerberosProviderConfig{
 //	    TargetSPN:   "HTTP/server.domain.com",
 //	    Realm:       "DOMAIN.COM",
-//	    Credentials: &auth.Credentials{Username: "user", Password: "pass"},
+//	    Credentials: &auth.Credentials{Username: "user", Password: os.Getenv("PSRP_PASSWORD")},
 //	})
 //	auth := auth.NewNegotiateAuth(provider)
 //

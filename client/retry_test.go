@@ -27,12 +27,12 @@ func TestIsRetryableError(t *testing.T) {
 			expected: true,
 		},
 		{
-			name:     "context cancelled",
+			name:     context.Canceled.Error(),
 			err:      context.Canceled,
 			expected: false,
 		},
 		{
-			name:     "EOF",
+			name:     io.EOF.Error(),
 			err:      io.EOF,
 			expected: true,
 		},

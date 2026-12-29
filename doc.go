@@ -27,9 +27,8 @@
 //	// 1. Configure the client
 //	cfg := client.DefaultConfig()
 //	cfg.Username = "user@domain.com"
-//	cfg.Password = "secret"
+//	cfg.Password = os.Getenv("PSRP_PASSWORD")
 //	cfg.UseTLS = true
-//	cfg.InsecureSkipVerify = true // For testing only
 //
 //	// 2. Create the client (target is hostname or IP)
 //	c, err := client.New("server-hostname", cfg)

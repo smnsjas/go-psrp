@@ -13,6 +13,10 @@ type KerberosProviderConfig struct {
 	// On non-Windows platforms, this field is ignored.
 	UseSSO bool
 
+	// Negotiate selects the Windows Negotiate SSP over verified HTTPS.
+	// By default, Windows uses the Kerberos-only SSP.
+	Negotiate bool
+
 	// Realm is the Kerberos realm (e.g., "DOMAIN.COM").
 	// If empty, derived from krb5.conf or SPN.
 	Realm string

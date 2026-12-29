@@ -27,6 +27,10 @@ type HvSocketIntegrationConfig struct {
 }
 
 func getHvSocketConfig(t *testing.T) *HvSocketIntegrationConfig {
+	t.Helper()
+	if os.Getenv("PSRP_LIVE_INTEGRATION") != "1" {
+		t.Skip("set PSRP_LIVE_INTEGRATION=1 to enable live integration tests")
+	}
 	vmid := os.Getenv("PSRP_TEST_VMID")
 	if vmid == "" {
 		t.Skip("PSRP_TEST_VMID not set, skipping HvSocket integration test")
@@ -56,7 +60,8 @@ func getHvSocketConfig(t *testing.T) *HvSocketIntegrationConfig {
 //
 //	$env:PSRP_TEST_VMID = "your-vm-guid"
 //	$env:PSRP_TEST_USER = "Administrator"
-//	$env:PSRP_PASSWORD = "password"
+//	# Supply PSRP_PASSWORD from a secret store.
+//	$env:PSRP_LIVE_INTEGRATION = "1"
 //	go test -v -tags="integration" ./client/... -run TestHvSocket_BasicConnection
 func TestHvSocket_BasicConnection(t *testing.T) {
 	cfg := getHvSocketConfig(t)
@@ -105,7 +110,8 @@ func TestHvSocket_BasicConnection(t *testing.T) {
 //
 //	$env:PSRP_TEST_VMID = "your-vm-guid"
 //	$env:PSRP_TEST_USER = "Administrator"
-//	$env:PSRP_PASSWORD = "password"
+//	# Supply PSRP_PASSWORD from a secret store.
+//	$env:PSRP_LIVE_INTEGRATION = "1"
 //	go test -v -tags="integration" ./client/... -run TestHvSocket_AutoReconnect -timeout 10m
 func TestHvSocket_AutoReconnect(t *testing.T) {
 	cfg := getHvSocketConfig(t)
@@ -165,7 +171,8 @@ func TestHvSocket_AutoReconnect(t *testing.T) {
 //
 //	$env:PSRP_TEST_VMID = "your-vm-guid"
 //	$env:PSRP_TEST_USER = "Administrator"
-//	$env:PSRP_PASSWORD = "password"
+//	# Supply PSRP_PASSWORD from a secret store.
+//	$env:PSRP_LIVE_INTEGRATION = "1"
 //	go test -v -tags="integration" ./client/... -run TestHvSocket_MultipleReconnects -timeout 15m
 func TestHvSocket_MultipleReconnects(t *testing.T) {
 	cfg := getHvSocketConfig(t)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	"github.com/smnsjas/go-psrp/client"
@@ -14,7 +15,7 @@ func ExampleNew() {
 	// 1. Configure the client
 	cfg := client.DefaultConfig()
 	cfg.Username = "administrator"
-	cfg.Password = "password"
+	cfg.Password = os.Getenv("PSRP_PASSWORD")
 	cfg.UseTLS = true
 	cfg.InsecureSkipVerify = false // Production setting
 
@@ -25,11 +26,11 @@ func ExampleNew() {
 	}
 
 	// 3. Cleanup on exit
-	// Using a new context for cleanup ensures it runs even if the main context is cancelled
+	// Using a new context for cleanup ensures it runs even if the main context is canceled
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		c.Close(ctx)
+		_ = c.Close(ctx)
 	}()
 
 	// 4. Connect explicitly
@@ -58,7 +59,8 @@ func ExampleClient_Execute_errorHandling() {
 	// Demonstrates handling the ErrNotConnected sentinel error
 	cfg := client.DefaultConfig()
 	cfg.Username = "user"
-	cfg.Password = "pass"
+	cfg.AuthType = client.AuthBasic // The example never connects.
+	cfg.Password = "synthetic-fixture"
 	c, err := client.New("server.local", cfg)
 	if err != nil {
 		log.Fatal(err)

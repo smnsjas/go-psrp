@@ -29,11 +29,16 @@ func (m *mockWSManClient) Receive(_ context.Context, _ *wsman.EndpointReference,
 	}, nil
 }
 
+const (
+	mockShellID   = "test-shell-id"
+	mockCommandID = "cmd-id"
+)
+
 func dummyEPR() *wsman.EndpointReference {
 	return &wsman.EndpointReference{
 		Address: "http://localhost:5985/wsman",
 		Selectors: []wsman.Selector{
-			{Name: "ShellId", Value: "test-shell-id"},
+			{Name: "ShellId", Value: mockShellID},
 		},
 	}
 }

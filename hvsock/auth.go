@@ -1,8 +1,7 @@
-//go:build windows
-
 package hvsock
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -18,389 +17,259 @@ import (
 	"github.com/google/uuid"
 )
 
-// Service GUIDs for PowerShell Direct
 var (
-	// PsrpBrokerServiceID is the first connection (broker/vmicvmsession)
+	// PsrpBrokerServiceID identifies the broker connection (vmicvmsession).
 	PsrpBrokerServiceID = uuid.MustParse("999e53d4-3d5c-4c3e-8779-bed06ec056e1")
-	// PsrpServerServiceID is the second connection (actual PowerShell process)
+	// PsrpServerServiceID identifies the connection to the PowerShell process.
 	PsrpServerServiceID = uuid.MustParse("a5201c21-2770-4c11-a68e-f182edb29220")
 )
 
-// Protocol constants
 const (
 	versionRequest = "VERSION"
 	clientVersion  = "VERSION_2"
 	versionPrefix  = "VERSION_"
+	ackPass        = "PASS"
+	ackFail        = "FAIL"
+	requestConfig  = "CONF"
+	tokenPrefix    = "TOKEN "
 
 	defaultAuthTimeout  = 10 * time.Second
 	maxTokenResponseLen = 16 * 1024
+	variableReplyIdle   = 50 * time.Millisecond
 )
 
-// Verbose enables debug logging
+// Verbose enables metadata-only broker diagnostics.
 var Verbose = os.Getenv("PSRP_DEBUG") != ""
 
-func debugf(format string, args ...interface{}) {
+func debugf(format string, args ...any) {
 	if Verbose {
 		log.Printf("[hvsock] "+format, args...)
 	}
 }
 
-// dialServiceWithTimeout connects to a specific HvSocket service with a timeout
-func dialServiceWithTimeout(ctx context.Context, vmID, serviceID uuid.UUID, timeout time.Duration) (net.Conn, error) {
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return DialService(dialCtx, vmID, serviceID)
+type authExchange struct {
+	conn     net.Conn
+	deadline time.Time
 }
 
-// ConnectAndAuthenticate performs the full two-stage PowerShell Direct connection:
-// 1. Connect to broker, exchange credentials, get token
-// 2. Connect to PS process, exchange token
-// Returns the final connection ready for PSRP protocol.
-func ConnectAndAuthenticate(ctx context.Context, vmID uuid.UUID, domain, user, pass, configName string) (net.Conn, error) {
-	debugf("=== Stage 1: Connecting to Broker ===")
-
-	// Stage 1: Connect to broker service (vmicvmsession)
-	brokerConn, err := dialServiceWithTimeout(ctx, vmID, PsrpBrokerServiceID, defaultAuthTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("dial broker: %w", err)
+func runAuthExchange(ctx context.Context, conn net.Conn, exchange func(authExchange) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	// Authenticate with broker and get token
-	token, err := authenticateWithBroker(brokerConn, domain, user, pass, configName)
-	if err != nil {
-		brokerConn.Close()
-		return nil, fmt.Errorf("broker auth: %w", err)
+	deadline := time.Now().Add(defaultAuthTimeout)
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
 	}
-
-	// Close broker connection - we need to make a new connection to the PS process
-	brokerConn.Close()
-	debugf("Broker connection closed. Token: [REDACTED len=%d]", len(token))
-
-	if token == "" {
-		return nil, fmt.Errorf("no token received from broker (legacy mode not supported)")
+	if err := conn.SetDeadline(deadline); err != nil {
+		return fmt.Errorf("set authentication deadline: %w", err)
 	}
-
-	// Stage 2: Retry connection to PS process
-	// The vmicvmsession service needs to spawn pwsh.exe and it needs to bind to the socket.
-	// This can take varying amounts of time depending on VM load.
-	debugf("=== Stage 2: Connecting to PowerShell Process ===")
-
-	const (
-		maxRetries   = 10
-		initialDelay = 250 * time.Millisecond
-		maxDelay     = 3 * time.Second
-		dialTimeout  = 5 * time.Second
-	)
-
-	var psConn net.Conn
-	var lastErr error
-	delay := initialDelay
-
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		// Small initial delay to let PS process start
-		if attempt == 1 {
-			time.Sleep(500 * time.Millisecond)
-		}
-
-		debugf("Stage 2 attempt %d/%d", attempt, maxRetries)
-
-		psConn, lastErr = dialServiceWithTimeout(ctx, vmID, PsrpServerServiceID, dialTimeout)
-		if lastErr == nil {
-			debugf("Stage 2 connection succeeded on attempt %d", attempt)
-			break
-		}
-
-		debugf("Stage 2 attempt %d failed: %v", attempt, lastErr)
-
-		if attempt < maxRetries {
-			debugf("Waiting %v before retry...", delay)
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return nil, fmt.Errorf("context cancelled during connection retry: %w", ctx.Err())
-			}
-
-			// Exponential backoff
-			delay = time.Duration(float64(delay) * 1.5)
-			if delay > maxDelay {
-				delay = maxDelay
-			}
-		}
+	// Each socket belongs to this stage until the handshake succeeds.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	err := exchange(authExchange{conn: conn, deadline: deadline})
+	stop()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-
-	if lastErr != nil {
-		return nil, fmt.Errorf("stage 2 failed after %d attempts: %w", maxRetries, lastErr)
-	}
-
-	// Authenticate with PS process using the token
-	if err := authenticateWithToken(psConn, token); err != nil {
-		psConn.Close()
-		return nil, fmt.Errorf("ps auth: %w", err)
-	}
-
-	debugf("=== Both stages complete - connection ready for PSRP ===")
-	return psConn, nil
-}
-
-// authenticateWithBroker handles the first-stage authentication (credential exchange)
-// Returns the authentication token for the second stage
-func authenticateWithBroker(conn net.Conn, domain, user, pass, configName string) (string, error) {
-	// Default domain to localhost if empty
-	if domain == "" || domain == "." {
-		domain = "localhost"
-	}
-
-	debugf("Starting broker authentication: domain=%q, user=[REDACTED], configName=%q", domain, configName)
-
-	// Step 1: Version Exchange
-	debugf("Sending VERSION request...")
-	if _, err := conn.Write([]byte(versionRequest)); err != nil {
-		return "", fmt.Errorf("send version request: %w", err)
-	}
-
-	versionResp, err := receiveASCII(conn, 16)
-	if err != nil {
-		return "", fmt.Errorf("read version response: %w", err)
-	}
-	debugf("Received version response: %q", versionResp)
-
-	if !strings.HasPrefix(versionResp, versionPrefix) {
-		return "", fmt.Errorf("server uses legacy protocol (got %q), VERSION_2+ required", versionResp)
-	}
-
-	debugf("Sending client version: %q", clientVersion)
-	if _, err := conn.Write([]byte(clientVersion)); err != nil {
-		return "", fmt.Errorf("send client version: %w", err)
-	}
-
-	ack, err := receiveASCII(conn, 4)
-	if err != nil {
-		return "", fmt.Errorf("read version ack: %w", err)
-	}
-	debugf("Received version ack: %q", ack)
-	if ack != "PASS" {
-		return "", fmt.Errorf("version negotiation failed: %s", ack)
-	}
-
-	// Step 2: Send Domain
-	debugf("Sending domain: %q", domain)
-	if _, err := conn.Write(encodeUTF16LE(domain)); err != nil {
-		return "", fmt.Errorf("send domain: %w", err)
-	}
-	if _, err := receiveASCII(conn, 4); err != nil {
-		return "", fmt.Errorf("read domain ack: %w", err)
-	}
-
-	// Step 3: Send Username
-	debugf("Sending username: %q", user)
-	if _, err := conn.Write(encodeUTF16LE(user)); err != nil {
-		return "", fmt.Errorf("send user: %w", err)
-	}
-	if _, err := receiveASCII(conn, 4); err != nil {
-		return "", fmt.Errorf("read user ack: %w", err)
-	}
-
-	// Step 4: Send Password
-	emptyPassword := pass == ""
-	if emptyPassword {
-		debugf("Sending EMPTYPW")
-		if _, err := conn.Write([]byte("EMPTYPW")); err != nil {
-			return "", fmt.Errorf("send emptypw: %w", err)
-		}
-	} else {
-		debugf("Sending NONEMPTYPW")
-		if _, err := conn.Write([]byte("NONEMPTYPW")); err != nil {
-			return "", fmt.Errorf("send nonemptypw: %w", err)
-		}
-		if _, err := receiveASCII(conn, 4); err != nil {
-			return "", fmt.Errorf("read password prompt ack: %w", err)
-		}
-		debugf("Sending password")
-		if _, err := conn.Write(encodeUTF16LE(pass)); err != nil {
-			return "", fmt.Errorf("send password: %w", err)
-		}
-	}
-
-	// Step 5: Receive credential response
-	credResp, err := receiveASCII(conn, 4)
-	if err != nil {
-		return "", fmt.Errorf("read credential response: %w", err)
-	}
-	debugf("Received credential response: %q", credResp)
-
-	switch credResp {
-	case "FAIL":
-		conn.Write([]byte("FAIL"))
-		return "", errors.New("authentication failed: invalid credentials")
-
-	case "PASS":
-		// Legacy mode - no token
-		conn.Write([]byte("PASS"))
-		return "", nil
-
-	case "CONF":
-		emptyConfig := configName == ""
-		if emptyConfig {
-			debugf("Sending EMPTYCF")
-			if _, err := conn.Write([]byte("EMPTYCF")); err != nil {
-				return "", fmt.Errorf("send emptycf: %w", err)
-			}
-		} else {
-			debugf("Sending NONEMPTYCF")
-			if _, err := conn.Write([]byte("NONEMPTYCF")); err != nil {
-				return "", fmt.Errorf("send nonemptycf: %w", err)
-			}
-			if _, err := receiveASCII(conn, 4); err != nil {
-				return "", fmt.Errorf("read config prompt ack: %w", err)
-			}
-			if _, err := conn.Write(encodeUTF16LE(configName)); err != nil {
-				return "", fmt.Errorf("send config name: %w", err)
-			}
-		}
-
-		// Receive token
-		tokenResp, err := receiveASCIIWithTimeout(conn, maxTokenResponseLen, defaultAuthTimeout)
-		if err != nil {
-			return "", fmt.Errorf("read token: %w", err)
-		}
-		debugf("Received token response: [REDACTED len=%d]", len(tokenResp))
-
-		if !strings.HasPrefix(tokenResp, "TOKEN ") {
-			// Truncate unexpected response to avoid leaking sensitive data in logs (CWE-209).
-			preview := tokenResp
-			if len(preview) > 64 {
-				preview = preview[:64] + "..."
-			}
-			return "", fmt.Errorf("expected token, got: %q", preview)
-		}
-
-		token := strings.TrimPrefix(tokenResp, "TOKEN ")
-		token = strings.TrimSpace(token)
-		debugf("Parsed token length: %d", len(token))
-
-		// Acknowledge token
-		debugf("Sending token ack (PASS)")
-		if _, err := conn.Write([]byte("PASS")); err != nil {
-			return "", fmt.Errorf("send token ack: %w", err)
-		}
-
-		return token, nil
-
-	default:
-		return "", fmt.Errorf("unexpected credential response: %q", credResp)
-	}
-}
-
-// authenticateWithToken handles the second-stage authentication (token exchange)
-func authenticateWithToken(conn net.Conn, token string) error {
-	debugf("Starting token authentication with token: [REDACTED len=%d]", len(token))
-
-	// Step 1: Version Exchange
-	debugf("Sending VERSION request...")
-	if _, err := conn.Write([]byte(versionRequest)); err != nil {
-		return fmt.Errorf("send version request: %w", err)
-	}
-
-	versionResp, err := receiveASCII(conn, 16)
-	if err != nil {
-		return fmt.Errorf("read version response: %w", err)
-	}
-	debugf("Received version response: %q", versionResp)
-
-	if !strings.HasPrefix(versionResp, versionPrefix) {
-		return fmt.Errorf("server uses legacy protocol (got %q)", versionResp)
-	}
-
-	debugf("Sending client version: %q", clientVersion)
-	if _, err := conn.Write([]byte(clientVersion)); err != nil {
-		return fmt.Errorf("send client version: %w", err)
-	}
-
-	ack, err := receiveASCII(conn, 4)
-	if err != nil {
-		return fmt.Errorf("read version ack: %w", err)
-	}
-	debugf("Received version ack: %q", ack)
-	if ack != "PASS" {
-		return fmt.Errorf("version negotiation failed: %s", ack)
-	}
-
-	// Step 2: Send token
-	tokenMsg := "TOKEN " + token
-	debugf("Sending token: [REDACTED]")
-	if _, err := conn.Write([]byte(tokenMsg)); err != nil {
-		return fmt.Errorf("send token: %w", err)
-	}
-
-	// Receive token response
-	tokenResp, err := receiveASCII(conn, 256)
-	if err != nil {
-		return fmt.Errorf("read token response: %w", err)
-	}
-	debugf("Received token response: [REDACTED len=%d]", len(tokenResp))
-
-	if tokenResp != "PASS" {
-		return fmt.Errorf("token authentication failed: %s", tokenResp)
-	}
-
-	debugf("Token authentication successful!")
-	return nil
-}
-
-// Authenticate is the legacy single-stage function. For new code, use ConnectAndAuthenticate.
-// This continues to work for the current single-connection approach during testing.
-func Authenticate(conn net.Conn, domain, user, pass, configName string) error {
-	token, err := authenticateWithBroker(conn, domain, user, pass, configName)
 	if err != nil {
 		return err
 	}
-	// If we got a token, we're in VERSION_2 mode and need a second connection
-	// But for now, we'll continue on the same connection (which won't work but allows testing)
-	if token != "" {
-		debugf("NOTE: Got token but continuing on same connection (this won't work for real use)")
+	err = conn.SetDeadline(time.Time{})
+	if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+		// The broker may close immediately after consuming our last acknowledgment.
+		return nil
+	}
+	return err
+}
+
+func authenticateBrokerContext(ctx context.Context, conn net.Conn, domain, user, pass, configName string) (string, error) {
+	var token string
+	err := runAuthExchange(ctx, conn, func(exchange authExchange) error {
+		var err error
+		token, err = exchange.broker(domain, user, pass, configName)
+		return err
+	})
+	return token, err
+}
+
+func authenticateTokenContext(ctx context.Context, conn net.Conn, token string) error {
+	return runAuthExchange(ctx, conn, func(exchange authExchange) error {
+		if err := exchange.negotiate(); err != nil {
+			return err
+		}
+		return exchange.submit("token", []byte(tokenPrefix+token))
+	})
+}
+
+// Authenticate performs the broker stage on a caller-supplied connection.
+// Use ConnectAndAuthenticate to connect through both stages to PowerShell.
+func Authenticate(conn net.Conn, domain, user, pass, configName string) error {
+	_, err := authenticateBrokerContext(context.Background(), conn, domain, user, pass, configName)
+	return err
+}
+
+func (a authExchange) broker(domain, user, pass, configName string) (string, error) {
+	if err := a.negotiate(); err != nil {
+		return "", err
+	}
+	if domain == "" || domain == "." {
+		domain = "localhost"
+	}
+	if err := a.submit("domain", encodeUTF16LE(domain)); err != nil {
+		return "", err
+	}
+	if err := a.submit("username", encodeUTF16LE(user)); err != nil {
+		return "", err
+	}
+	if err := a.sendOptional("password", "EMPTYPW", "NONEMPTYPW", pass); err != nil {
+		return "", err
+	}
+
+	status, err := a.readStatus()
+	if err != nil {
+		return "", fmt.Errorf("read credential status: %w", err)
+	}
+	switch status {
+	case ackFail:
+		return "", errors.Join(errors.New("authentication failed: invalid credentials"), a.write("credential status", []byte(ackFail)))
+	case ackPass:
+		// A legacy peer does not issue a token. The two-stage dialer rejects it.
+		return "", a.write("credential status", []byte(ackPass))
+	case requestConfig:
+		if err := a.sendOptional("configuration", "EMPTYCF", "NONEMPTYCF", configName); err != nil {
+			return "", err
+		}
+	default:
+		return "", errors.New("unexpected credential status")
+	}
+
+	return a.receiveBrokerToken()
+}
+
+func (a authExchange) receiveBrokerToken() (string, error) {
+	reply, err := a.readVariable(maxTokenResponseLen)
+	if err != nil {
+		return "", fmt.Errorf("read broker token: %w", err)
+	}
+	token, ok := strings.CutPrefix(reply, tokenPrefix)
+	token = strings.TrimSpace(token)
+	if !ok || token == "" {
+		return "", errors.New("broker returned an invalid token response")
+	}
+	debugf("Broker token received; bytes=%d", len(token))
+	if err := a.write("token acknowledgment", []byte(ackPass)); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func (a authExchange) negotiate() error {
+	if err := a.write("version request", []byte(versionRequest)); err != nil {
+		return err
+	}
+	version, err := a.readVariable(16)
+	if err != nil {
+		return fmt.Errorf("read version response: %w", err)
+	}
+	suffix, ok := strings.CutPrefix(version, versionPrefix)
+	if !ok || suffix == "" || strings.IndexFunc(suffix, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return errors.New("peer did not return a supported PowerShell Direct version")
+	}
+	return a.submit("version", []byte(clientVersion))
+}
+
+func (a authExchange) sendOptional(field, empty, nonempty, value string) error {
+	if value == "" {
+		return a.write(field, []byte(empty))
+	}
+	if err := a.submit(field+" prompt", []byte(nonempty)); err != nil {
+		return err
+	}
+	data := encodeUTF16LE(value)
+	defer clear(data)
+	return a.write(field, data)
+}
+
+func (a authExchange) submit(field string, data []byte) error {
+	if err := a.write(field, data); err != nil {
+		return err
+	}
+	status, err := a.readStatus()
+	if err != nil {
+		return fmt.Errorf("read %s acknowledgment: %w", field, err)
+	}
+	if status != ackPass {
+		return fmt.Errorf("peer rejected %s", field)
 	}
 	return nil
 }
 
-// receiveASCII reads up to maxLen bytes and returns as ASCII string with default timeout
-func receiveASCII(conn net.Conn, maxLen int) (string, error) {
-	return receiveASCIIWithTimeout(conn, maxLen, defaultAuthTimeout)
+func (a authExchange) write(field string, data []byte) error {
+	n, err := a.conn.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return fmt.Errorf("send %s: %w", field, err)
+	}
+	debugf("Sent %s; bytes=%d", field, n)
+	return nil
 }
 
-// receiveASCIIWithTimeout reads up to maxLen bytes with specified timeout
-func receiveASCIIWithTimeout(conn net.Conn, maxLen int, timeout time.Duration) (string, error) {
-	buf := make([]byte, maxLen)
-	debugf("  receiveASCII: waiting for up to %d bytes (timeout: %v)...", maxLen, timeout)
-
-	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return "", fmt.Errorf("set read deadline: %w", err)
-	}
-	defer conn.SetReadDeadline(time.Time{})
-
-	n, err := conn.Read(buf)
-	if err != nil {
-		if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-			debugf("  receiveASCII: timeout after %v", timeout)
-			return "", fmt.Errorf("read timeout: server did not respond within %v", timeout)
-		}
-		debugf("  receiveASCII: error: %v", err)
+func (a authExchange) readStatus() (string, error) {
+	var status [4]byte
+	if _, err := io.ReadFull(a.conn, status[:]); err != nil {
 		return "", err
 	}
-
-	if n == 0 {
-		debugf("  receiveASCII: got 0 bytes (EOF)")
-		return "", io.EOF
-	}
-
-	debugf("  receiveASCII: got %d bytes: %x", n, buf[:n])
-	result := string(buf[:n])
-	result = strings.TrimRight(result, "\x00")
-	return result, nil
+	return string(status[:]), nil
 }
 
-// encodeUTF16LE converts string to UTF-16LE bytes
+// PowerShell Direct sends version and token replies with no length field.
+// Null-terminated replies can finish immediately. For older unterminated
+// replies, bounded read inactivity marks the end of the response. This cannot
+// distinguish a complete token from one that stalls longer than the interval.
+func (a authExchange) readVariable(maxBytes int) (value string, err error) {
+	defer func() {
+		if restore := a.conn.SetReadDeadline(a.deadline); restore != nil && !errors.Is(restore, io.ErrClosedPipe) && !errors.Is(restore, net.ErrClosed) {
+			err = errors.Join(err, restore)
+		}
+	}()
+	buffer := make([]byte, maxBytes+1)
+	var used int
+	for used < len(buffer) {
+		n, err := a.conn.Read(buffer[used:])
+		if n > 0 {
+			used += n
+			if end := bytes.IndexByte(buffer[:used], 0); end >= 0 && end <= maxBytes {
+				return string(buffer[:end]), nil
+			}
+		}
+		if err != nil {
+			var timeout net.Error
+			if used > 0 && used <= maxBytes && errors.As(err, &timeout) && timeout.Timeout() {
+				return string(buffer[:used]), nil
+			}
+			return "", err
+		}
+		if n == 0 {
+			return "", io.ErrNoProgress
+		}
+		if err := a.conn.SetReadDeadline(minTime(a.deadline, time.Now().Add(variableReplyIdle))); err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("broker response exceeds %d bytes", maxBytes)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 func encodeUTF16LE(s string) []byte {
 	runes := utf16.Encode([]rune(s))
+	defer clear(runes)
 	buf := make([]byte, len(runes)*2)
 	for i, r := range runes {
 		binary.LittleEndian.PutUint16(buf[i*2:], r)

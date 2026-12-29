@@ -2,6 +2,7 @@ package winrs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,13 +12,16 @@ import (
 
 // Process represents a command running in a WinRS shell.
 type Process struct {
-	shell     *Shell
-	commandID string
-	stdout    []byte
-	stderr    []byte
-	exitCode  int
-	done      bool
-	mu        sync.Mutex
+	shell       *Shell
+	commandID   string
+	stdout      []byte
+	stderr      []byte
+	exitCode    int
+	exitKnown   bool
+	done        bool
+	err         error
+	receiveSlot chan struct{}
+	mu          sync.Mutex
 }
 
 // Run executes a command and waits for completion.
@@ -29,24 +33,21 @@ func (s *Shell) Run(ctx context.Context, executable string, args ...string) (*Pr
 		return nil, err
 	}
 
-	if err := proc.Wait(ctx); err != nil {
-		return nil, err
-	}
-
-	return proc, nil
+	return proc, proc.Wait(ctx)
 }
 
 // Start executes a command without waiting for completion.
 // Use Wait() to block until the process finishes.
 func (s *Shell) Start(ctx context.Context, executable string, args ...string) (*Process, error) {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if err := s.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer s.release()
+	if s.closeRequested {
 		return nil, ErrShellClosed
 	}
-	s.mu.Unlock()
 
-	if executable == "" {
+	if strings.TrimSpace(executable) == "" {
 		return nil, ErrInvalidExecutable
 	}
 
@@ -61,46 +62,95 @@ func (s *Shell) Start(ctx context.Context, executable string, args ...string) (*
 		return nil, fmt.Errorf("winrs: start command: %w", err)
 	}
 
-	return &Process{
-		shell:     s,
-		commandID: returnedID,
-	}, nil
+	if strings.TrimSpace(returnedID) == "" {
+		return nil, errors.New("winrs: command response omitted command ID")
+	}
+	return &Process{shell: s, commandID: returnedID, receiveSlot: make(chan struct{}, 1)}, nil
 }
 
-// Wait blocks until the process completes.
+// Wait drains output and waits for completion. Captured partial output remains
+// available if the receive fails. Later calls return the same terminal result.
 func (p *Process) Wait(ctx context.Context) error {
+	return p.collect(ctx, nil)
+}
+
+// Stream delivers output chunks to emit until the command terminates. The
+// callback must respect ctx. Streamed output is retained only by the receiver.
+func (p *Process) Stream(ctx context.Context, emit func(stdout, stderr []byte) error) error {
+	if emit == nil {
+		return errors.New("winrs: stream output callback is nil")
+	}
+	return p.collect(ctx, emit)
+}
+
+func (p *Process) collect(ctx context.Context, emit func(stdout, stderr []byte) error) error {
+	select {
+	case p.receiveSlot <- struct{}{}:
+		defer func() { <-p.receiveSlot }()
+	case <-ctx.Done():
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.done {
+			return p.err
+		}
+		return ctx.Err()
+	}
 	p.mu.Lock()
 	if p.done {
-		p.mu.Unlock()
-		return nil
+		defer p.mu.Unlock()
+		return p.err
 	}
 	p.mu.Unlock()
 
 	for {
-		result, err := p.shell.transport.Receive(ctx, p.shell.epr, p.commandID)
-		if err != nil {
-			return fmt.Errorf("winrs: receive output: %w", err)
+		if err := ctx.Err(); err != nil {
+			return p.finish(err)
 		}
-
-		p.mu.Lock()
-		p.stdout = append(p.stdout, result.Stdout...)
-		p.stderr = append(p.stderr, result.Stderr...)
-		p.exitCode = result.ExitCode
-
+		result, receiveErr := p.shell.transport.Receive(ctx, p.shell.epr, p.commandID)
+		var emitErr error
+		if result != nil {
+			p.recordOutput(result, emit == nil)
+			if emit != nil {
+				emitErr = emit(result.Stdout, result.Stderr)
+			}
+		}
+		if receiveErr != nil {
+			return p.finish(errors.Join(fmt.Errorf("winrs: receive output: %w", receiveErr), emitErr))
+		}
+		if emitErr != nil {
+			return p.finish(emitErr)
+		}
+		if result == nil {
+			return p.finish(errors.New("winrs: receive returned no response"))
+		}
 		if result.Done {
-			p.done = true
-			p.mu.Unlock()
-			return nil
+			return p.finish(nil)
 		}
-		p.mu.Unlock()
-
-		// Check context cancellation
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if result.CommandState == wsman.NsShell+"/CommandState/Done" {
+			return p.finish(errors.New("winrs: completed command response has no exit status"))
 		}
 	}
+}
+
+func (p *Process) recordOutput(result *wsman.ReceiveResult, capture bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if capture {
+		p.stdout = append(p.stdout, result.Stdout...)
+		p.stderr = append(p.stderr, result.Stderr...)
+	}
+	if result.Done {
+		p.exitCode, p.exitKnown = result.ExitCode, true
+	}
+}
+
+func (p *Process) finish(err error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.done {
+		p.done, p.err = true, err
+	}
+	return p.err
 }
 
 // Send sends data to the process's stdin.
@@ -154,20 +204,30 @@ func (p *Process) Stderr() []byte {
 	return p.stderr
 }
 
-// ExitCode returns the process exit code. Safe to call after Wait() completes.
+// ExitCode returns the exit code, or -1 if no exit code was received.
 func (p *Process) ExitCode() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.exitCode
+	code, known := p.ExitStatus()
+	if !known {
+		return -1
+	}
+	return code
 }
 
-// SetResult sets the process result from a receive operation (for streaming).
-// This is an internal method used by ExecuteCmdStream for real-time output.
-func (p *Process) SetResult(result *wsman.ReceiveResult) {
+// ExitStatus reports the exit code and whether the server supplied it.
+func (p *Process) ExitStatus() (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.stdout = append(p.stdout, result.Stdout...)
-	p.stderr = append(p.stderr, result.Stderr...)
-	p.exitCode = result.ExitCode
-	p.done = result.Done
+	return p.exitCode, p.exitKnown
+}
+
+// SetResult records a receive result supplied by an external consumer.
+func (p *Process) SetResult(result *wsman.ReceiveResult) {
+	p.recordOutput(result, true)
+	if result.Done {
+		p.mu.Lock()
+		if !p.done {
+			p.done = true
+		}
+		p.mu.Unlock()
+	}
 }

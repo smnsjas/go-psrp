@@ -2,9 +2,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
@@ -26,6 +26,8 @@ type EventSubscription struct {
 	cancel       context.CancelFunc
 	ctx          context.Context
 	pollInterval time.Duration
+	done         chan struct{}
+	cleanupErr   error
 }
 
 // SubscribeOptions contains options for the Subscribe operation.
@@ -37,7 +39,7 @@ type SubscribeOptions struct {
 
 // Subscribe subscribes to specific events using a WQL query.
 // It returns an EventSubscription which provides channels for events and errors.
-// The subscription will automatically poll for events until Close() is called or the context is cancelled.
+// The subscription will automatically poll for events until Close() is called or the context is canceled.
 func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeOptions) (*EventSubscription, error) {
 	// Default options
 	opt := SubscribeOptions{
@@ -46,6 +48,9 @@ func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeO
 		PollInterval: 2 * time.Second,
 	}
 	if len(opts) > 0 {
+		if opts[0].Expires < 0 || opts[0].PollInterval < 0 {
+			return nil, errors.New("subscription expiry and poll interval must be nonnegative")
+		}
 		if opts[0].ResourceURI != "" {
 			opt.ResourceURI = opts[0].ResourceURI
 		}
@@ -65,21 +70,23 @@ func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeO
 		return nil, fmt.Errorf("resource URI too long (max 2KB)")
 	}
 
-	// 1. Perform WS-Eventing Subscribe
-	// Check if wsman is initialized (it should be if Connect/New was called)
-	if c.wsman == nil {
-		return nil, fmt.Errorf("wsman client not initialized")
-	}
-
-	sub, err := c.wsman.Subscribe(ctx, opt.ResourceURI, query)
+	ctx, release, err := c.beginWSManOperation(ctx)
 	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	logger := c.slogLogger
+	c.mu.Unlock()
+	sub, err := c.wsman.SubscribeWithExpiry(ctx, opt.ResourceURI, query, opt.Expires)
+	if err != nil {
+		release()
 		return nil, fmt.Errorf("subscribe failed: %w", err)
 	}
 
 	// 2. Setup subscription object
-	ctx, cancel := context.WithCancel(context.Background()) // internal context for polling loop
+	ctx, cancel := context.WithTimeout(ctx, opt.Expires)
 	es := &EventSubscription{
-		logger:       c.slogLogger, // Inherit logger from client
+		logger:       logger,
 		client:       c.wsman,
 		sub:          sub,
 		resourceURI:  opt.ResourceURI,
@@ -88,24 +95,24 @@ func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeO
 		cancel:       cancel,
 		ctx:          ctx,
 		pollInterval: opt.PollInterval,
+		done:         make(chan struct{}),
 	}
 
-	c.logInfo("Subscribed to events: query='%s', sub_id='%s'", query, sub.SubscriptionID)
+	c.logInfo("Subscribed to events")
 
 	// Expose read-only channels
 	es.Events = es.events
 	es.Errors = es.errors
 
 	// 3. Start polling loop
-	go es.pollLoop()
+	go func() { defer release(); es.pollLoop() }()
 
 	return es, nil
 }
 
 // pollLoop handles the periodic Pull operations.
 func (es *EventSubscription) pollLoop() {
-	defer close(es.events)
-	defer close(es.errors)
+	defer es.finish()
 
 	ticker := time.NewTicker(es.pollInterval)
 	defer ticker.Stop()
@@ -117,32 +124,20 @@ func (es *EventSubscription) pollLoop() {
 		case <-es.ctx.Done():
 			return
 		case <-ticker.C:
+			if es.ctx.Err() != nil {
+				return
+			}
 			// Perform Pull
 			// We use a longer timeout than the server-side limits (MaxTime PT5S / OperationTimeout PT20S)
 			pullCtx, cancel := context.WithTimeout(es.ctx, 45*time.Second)
 			resp, err := es.client.Pull(pullCtx, es.resourceURI, enumContext, 100)
 			cancel()
+			if es.ctx.Err() != nil {
+				return
+			}
 
 			if err != nil {
-				// Send error but don't stop unless it's fatal
-				errMsg := err.Error()
-
-				// Log warning
-				if es.logger != nil {
-					es.logger.Warn("Event poll failed", "error", err)
-				}
-
-				select {
-				case es.errors <- fmt.Errorf("pull error: %w", err):
-				default:
-					// Drop error if channel full to avoid blocking or allocation
-				}
-
-				// If the context is invalid, we can't continue polling this subscription
-				if strings.Contains(errMsg, "InvalidEnumerationContext") {
-					if es.logger != nil {
-						es.logger.Error("Subscription ended: Invalid Enumeration Context")
-					}
+				if es.reportPullError(err) {
 					return
 				}
 				continue
@@ -177,17 +172,45 @@ func (es *EventSubscription) pollLoop() {
 	}
 }
 
-// Close unsubscribes and stops the polling loop.
-func (es *EventSubscription) Close() error {
-	es.cancel() // Stop polling loop
-
+// reportPullError reports a failed poll and returns whether to end the subscription.
+func (es *EventSubscription) reportPullError(err error) bool {
 	if es.logger != nil {
-		es.logger.Info("Closing event subscription")
+		es.logger.Warn("Event poll failed", "error_type", fmt.Sprintf("%T", err))
+	}
+	select {
+	case es.errors <- fmt.Errorf("pull error: %w", err):
+	default:
 	}
 
-	// Perform best-effort Unsubscribe
+	var fault *wsman.Fault
+	if !errors.As(err, &fault) || !fault.IsInvalidEnumerationContext() {
+		return false
+	}
+	if es.logger != nil {
+		es.logger.Error("Subscription ended: Invalid Enumeration Context")
+	}
+	return true
+}
+
+// Close unsubscribes and stops the polling loop.
+func (es *EventSubscription) Close() error {
+	es.cancel()
+	<-es.done
+	return es.cleanupErr
+}
+
+func (es *EventSubscription) finish() {
+	es.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	return es.client.Unsubscribe(ctx, es.sub)
+	es.cleanupErr = es.client.Unsubscribe(ctx, es.sub)
+	if es.cleanupErr != nil {
+		select {
+		case es.errors <- es.cleanupErr:
+		default:
+		}
+	}
+	close(es.events)
+	close(es.errors)
+	close(es.done)
 }

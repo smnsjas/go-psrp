@@ -3,6 +3,8 @@ package wsman
 import (
 	"context"
 	"encoding/xml"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -133,15 +135,7 @@ func TestClient_Send(t *testing.T) {
 		_, _ = r.Body.Read(body)
 		receivedBody = string(body)
 
-		response := `<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
-  <s:Body>
-    <rsp:SendResponse xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"/>
-  </s:Body>
-</s:Envelope>`
-		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(response))
+		sendOKResponse(w)
 	}))
 	defer server.Close()
 
@@ -265,3 +259,139 @@ func TestClient_Delete(t *testing.T) {
 
 // Suppress unused import warning for xml package.
 var _ = xml.Name{}
+
+func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
+	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+  <Body><ReceiveResponse xmlns="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
+    <Stream Name="stdout" CommandId="command-id">invalid</Stream>
+    <Stream Name="stderr" CommandId="command-id">ZGlhZ25vc3RpYw==</Stream>
+    <CommandState State="Done"><ExitCode>3</ExitCode></CommandState>
+  </ReceiveResponse></Body></Envelope>`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), ">stdout stderr</rsp:DesiredStream>") {
+			t.Error("WinRS receive did not request stderr")
+		}
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer server.Close()
+	c := NewClient(server.URL, transport.NewHTTPTransport())
+	epr := dummyEPR()
+	epr.ResourceURI = ResourceURIWinRS
+	res, err := c.Receive(context.Background(), epr, "command-id")
+	var streamErr *StreamDecodeError
+	if !errors.As(err, &streamErr) || streamErr.CommandID != "command-id" || streamErr.Stream != "stdout" {
+		t.Fatalf("Receive error = %v", err)
+	}
+	if res == nil || string(res.Stderr) != "diagnostic" || !res.Done || res.ExitCode != 3 {
+		t.Fatalf("partial result = %+v", res)
+	}
+}
+
+func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
+	const envValue = "<name>&value"
+	const dir = `C:\A&B café`
+	const command = "echo café & echo test"
+	const args = `a "quoted" argument & more`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Body struct {
+				Shell *struct {
+					WorkingDirectory string `xml:"WorkingDirectory"`
+					OutputStreams    string `xml:"OutputStreams"`
+					Variable         string `xml:"Environment>Variable"`
+				} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Shell"`
+				CommandLine *struct {
+					Command   string `xml:"Command"`
+					Arguments string `xml:"Arguments"`
+				} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandLine"`
+			} `xml:"Body"`
+		}
+		if err := xml.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var reply string
+		if shell := request.Body.Shell; shell != nil {
+			if shell.WorkingDirectory != dir || shell.Variable != envValue || shell.OutputStreams != "stdout stderr" {
+				t.Errorf("shell settings = %+v", shell)
+			}
+			reply = `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">shell</Selector></SelectorSet></ReferenceParameters></ResourceCreated>`
+		} else if cmd := request.Body.CommandLine; cmd != nil {
+			if cmd.Command != command || cmd.Arguments != args {
+				t.Errorf("command settings = %+v", cmd)
+			}
+			reply = `<rsp:CommandResponse><rsp:CommandId>22222222-2222-2222-2222-222222222222</rsp:CommandId></rsp:CommandResponse>`
+		} else {
+			t.Error("missing explicit shell namespace or payload")
+		}
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+		  xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"><s:Body>`+reply+`</s:Body></s:Envelope>`)
+	}))
+	defer server.Close()
+	client := NewClient(server.URL, transport.NewHTTPTransport())
+	epr, err := client.CreateWinRSShell(context.Background(), nil, dir, map[string]string{"TEST": envValue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epr.ResourceURI != ResourceURIWinRS {
+		t.Fatalf("ResourceURI = %s", epr.ResourceURI)
+	}
+	if _, err := client.Command(context.Background(), epr, command, args); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTP500SOAPFault(t *testing.T) {
+	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+  <Body><Fault><Code><Value>Sender</Value><Subcode><Value>x:TimedOut</Value></Subcode></Code>
+  <Reason><Text>operation did not finish</Text></Reason>
+  <Detail><WSManFault xmlns="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault" Code="2150858793"/></Detail>
+  </Fault></Body></Envelope>`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, reply)
+	}))
+	defer server.Close()
+	c := NewClient(server.URL, transport.NewHTTPTransport())
+	var fault *Fault
+	if err := c.Send(context.Background(), dummyEPR(), "command-id", "stdin", nil); !errors.As(err, &fault) ||
+		fault.WSManCode != 2150858793 || !fault.IsTimeout() {
+		t.Fatalf("Send error = %v", err)
+	}
+	res, err := c.Receive(context.Background(), dummyEPR(), "command-id")
+	if err != nil || res == nil || res.Done {
+		t.Fatalf("Receive on operation timeout = %+v, %v", res, err)
+	}
+}
+
+func TestConnectWithResourceURIRequiresHandshakeResponse(t *testing.T) {
+	const resource = "http://schemas.microsoft.com/powershell/Custom.Endpoint"
+	for _, test := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{name: "valid", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'>aGk=</connectResponseXml>", want: "hi"},
+		{name: "empty"},
+		{name: "invalid", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'>!</connectResponseXml>"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request, _ := io.ReadAll(r.Body)
+				if !strings.Contains(string(request), resource) {
+					t.Error("Connect used a different resource URI")
+				}
+				_, _ = io.WriteString(w, `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+				  <Body><ConnectResponse xmlns="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">`+test.payload+`</ConnectResponse></Body></Envelope>`)
+			}))
+			defer server.Close()
+			c := NewClient(server.URL, transport.NewHTTPTransport())
+			data, err := c.ConnectWithResourceURI(context.Background(), "shell", "aW5pdA==", resource)
+			if string(data) != test.want || (err != nil) != (test.want == "") {
+				t.Fatalf("Connect response = %q, %v", data, err)
+			}
+		})
+	}
+}

@@ -1,0 +1,361 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Azure/go-ntlmssp"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "97e14cfc410c6f453d41913b98a3440f0e4cbb798589a6b618a3a84d2b0d0cfc"
+        }
+      ],
+      "name": "github.com/Azure/go-ntlmssp",
+      "purl": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.1.1"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/Microsoft/go-winio@v0.6.4?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Microsoft/go-winio"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "909176a5a9ad6025977f4c404fcb00930282d29325d87601ad13c702ac9473e8"
+        }
+      ],
+      "name": "github.com/Microsoft/go-winio",
+      "purl": "pkg:golang/github.com/Microsoft/go-winio@v0.6.4?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.6.4"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/alexbrainman/sspi"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e1d014f455c8c9092da6850080e24adce4c573fc6e8343c25d80aa5341600ca2"
+        }
+      ],
+      "name": "github.com/alexbrainman/sspi",
+      "purl": "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.0.0-20250919150558-7d374ff0d59e"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-crypt/x"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2653fdb0e22d52b03c6c22f94dd02601c888c04ad4e4597440f0196354bc5797"
+        }
+      ],
+      "name": "github.com/go-crypt/x",
+      "purl": "pkg:golang/github.com/go-crypt/x@v0.5.0?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.5.0"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-krb5/krb5"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bcd9e5b300bcd14da1e26b5a87e44f3101665ed039d7a57185d7c631819d0edd"
+        }
+      ],
+      "name": "github.com/go-krb5/krb5",
+      "purl": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.1.1-0.20261229035553-41926696f055"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-krb5/x"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "31d0ae35a2065b37fe8cbcd586f3eb7a730ab54600f013c310bb02af58569fe0"
+        }
+      ],
+      "name": "github.com/go-krb5/x",
+      "purl": "pkg:golang/github.com/go-krb5/x@v0.4.1?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.4.1"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/google/uuid"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "348bda24330eb231c0f27d630212d2833ac0cf2d4782bfa136b6f9edefbde05d"
+        }
+      ],
+      "name": "github.com/google/uuid",
+      "purl": "pkg:golang/github.com/google/uuid@v1.6.0?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v1.6.0"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-ntlm-cbt"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "079448b818e9a91df0c83717b31c9084eb1ec4f188e7f50a208266f1fd405d17"
+        }
+      ],
+      "name": "github.com/smnsjas/go-ntlm-cbt",
+      "purl": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.0.0-20260108200318-21a2243a4ddc"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-psrpcore"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "562084a2eb67c7f809d5bff6facf2ab5d79b2ce9a7dd0bc0fd24d458351bc5ea"
+        }
+      ],
+      "name": "github.com/smnsjas/go-psrpcore",
+      "purl": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.0.0-20261222202358-b45ae2bac801"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/crypto@v0.62.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7e77c119e0d333b00b798a28f3c55b024b2829f5ac70e6c23a252f22601bc19a"
+        }
+      ],
+      "name": "golang.org/x/crypto",
+      "purl": "pkg:golang/golang.org/x/crypto@v0.62.0?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.62.0"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1a241b239488b0f2ba8a3bc76c425371c1df569bb535e50ece4d88d288e453fb"
+        }
+      ],
+      "name": "golang.org/x/sys",
+      "purl": "pkg:golang/golang.org/x/sys@v0.51.0?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.51.0"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/term@v0.49.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a16dca56500d8a3757102e796e0a1a35d51e3f94703e3dd695f73e238d6adfe5"
+        }
+      ],
+      "name": "golang.org/x/term",
+      "purl": "pkg:golang/golang.org/x/term@v0.49.0?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.49.0"
+    }
+  ],
+  "dependencies": [
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+        "pkg:golang/github.com/Microsoft/go-winio@v0.6.4?type=module",
+        "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?type=module",
+        "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+        "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
+        "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+        "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client"
+    },
+    {
+      "ref": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/Microsoft/go-winio@v0.6.4?type=module"
+    },
+    {
+      "ref": "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module",
+        "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+        "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module"
+    },
+    {
+      "ref": "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+        "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+        "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+      ],
+      "ref": "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+    },
+    {
+      "ref": "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+      ],
+      "ref": "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-psrp"
+        }
+      ],
+      "name": "github.com/smnsjas/go-psrp",
+      "properties": [
+        {
+          "name": "cdx:gomod:build:env:CGO_ENABLED",
+          "value": "0"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOARCH",
+          "value": "amd64"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOOS",
+          "value": "windows"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOVERSION",
+          "value": "go1.27.5"
+        }
+      ],
+      "purl": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?goarch=amd64&goos=windows&type=module#cmd/psrp-client",
+      "type": "application",
+      "version": "0.0.0"
+    },
+    "tools": [
+      {
+        "externalReferences": [
+          {
+            "type": "vcs",
+            "url": "https://github.com/CycloneDX/cyclonedx-gomod"
+          },
+          {
+            "type": "website",
+            "url": "https://cyclonedx.org"
+          }
+        ],
+        "name": "cyclonedx-gomod",
+        "vendor": "CycloneDX",
+        "version": "v1.12.0"
+      }
+    ]
+  },
+  "specVersion": "1.6",
+  "version": 1
+}

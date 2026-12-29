@@ -20,15 +20,18 @@ import (
 //	PSRP_TEST_SERVER - WinRM server hostname
 //	PSRP_TEST_USER   - Username
 //	PSRP_PASSWORD    - Password (reuses existing env var)
-//	PSRP_TEST_TLS    - "true" to use HTTPS
+//	PSRP_LIVE_INTEGRATION - "1" enables live tests over verified HTTPS
 type IntegrationTestConfig struct {
 	Server   string
 	Username string
 	Password string
-	UseTLS   bool
 }
 
 func getIntegrationConfig(t *testing.T) *IntegrationTestConfig {
+	t.Helper()
+	if os.Getenv("PSRP_LIVE_INTEGRATION") != "1" {
+		t.Skip("set PSRP_LIVE_INTEGRATION=1 to enable live integration tests")
+	}
 	server := os.Getenv("PSRP_TEST_SERVER")
 	if server == "" {
 		t.Skip("PSRP_TEST_SERVER not set, skipping integration test")
@@ -48,7 +51,6 @@ func getIntegrationConfig(t *testing.T) *IntegrationTestConfig {
 		Server:   server,
 		Username: user,
 		Password: pass,
-		UseTLS:   os.Getenv("PSRP_TEST_TLS") == "true",
 	}
 }
 
@@ -59,8 +61,8 @@ func getIntegrationConfig(t *testing.T) *IntegrationTestConfig {
 //
 //	export PSRP_TEST_SERVER=your-server.domain.com
 //	export PSRP_TEST_USER=Administrator
-//	export PSRP_PASSWORD=YourPassword
-//	export PSRP_TEST_TLS=true
+//	# Supply PSRP_PASSWORD from a secret store.
+//	export PSRP_LIVE_INTEGRATION=1
 //	go test -v -tags=integration ./client/... -run TestAutoReconnect_RemoteServer
 func TestAutoReconnect_RemoteServer(t *testing.T) {
 	cfg := getIntegrationConfig(t)
@@ -69,11 +71,6 @@ func TestAutoReconnect_RemoteServer(t *testing.T) {
 	clientCfg := client.DefaultConfig()
 	clientCfg.Username = cfg.Username
 	clientCfg.Password = cfg.Password
-	clientCfg.UseTLS = cfg.UseTLS
-	if cfg.UseTLS {
-		clientCfg.Port = 5986 // HTTPS port
-	}
-	clientCfg.InsecureSkipVerify = true // For testing with self-signed certs
 	clientCfg.AuthType = client.AuthNTLM
 	clientCfg.KeepAliveInterval = 5 * time.Second
 	clientCfg.Reconnect.Enabled = true
@@ -240,16 +237,14 @@ func observeKeepalive(ctx context.Context, c *client.Client, t *testing.T) testR
 // TestReconnect_SimulatedFailure tests reconnection by intentionally failing mid-command.
 // This requires manual intervention: restart WinRM on the server during the test.
 func TestReconnect_SimulatedFailure(t *testing.T) {
+	if os.Getenv("PSRP_MANUAL_RESTART") != "1" {
+		t.Skip("set PSRP_MANUAL_RESTART=1 for the manual WinRM restart test")
+	}
 	cfg := getIntegrationConfig(t)
 
 	clientCfg := client.DefaultConfig()
 	clientCfg.Username = cfg.Username
 	clientCfg.Password = cfg.Password
-	clientCfg.UseTLS = cfg.UseTLS
-	if cfg.UseTLS {
-		clientCfg.Port = 5986 // HTTPS port
-	}
-	clientCfg.InsecureSkipVerify = true
 	clientCfg.AuthType = client.AuthNTLM
 	clientCfg.KeepAliveInterval = 5 * time.Second
 	clientCfg.Reconnect.Enabled = true

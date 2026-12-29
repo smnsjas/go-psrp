@@ -15,12 +15,15 @@ import (
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
+const shellIDSelector = "ShellId"
+
 // PoolClient defines the WSMan operations needed by RunspacePool.
 type PoolClient interface {
 	Create(ctx context.Context, options map[string]string, creationXML string) (*wsman.EndpointReference, error)
 	Delete(ctx context.Context, epr *wsman.EndpointReference) error
 	Command(ctx context.Context, epr *wsman.EndpointReference, commandID, arguments string) (string, error)
 	Send(ctx context.Context, epr *wsman.EndpointReference, commandID, stream string, data []byte) error
+	SendMulti(ctx context.Context, epr *wsman.EndpointReference, commandID, stream string, dataSlices [][]byte) error
 	Receive(ctx context.Context, epr *wsman.EndpointReference, commandID string) (*wsman.ReceiveResult, error)
 	Signal(ctx context.Context, epr *wsman.EndpointReference, commandID, code string) error
 	Disconnect(ctx context.Context, epr *wsman.EndpointReference) error
@@ -68,7 +71,7 @@ func (b *WSManBackend) SetEPR(epr *wsman.EndpointReference) {
 	b.epr = epr
 	// Extract ShellID from selectors if present
 	for _, s := range epr.Selectors {
-		if strings.EqualFold(s.Name, "ShellId") {
+		if strings.EqualFold(s.Name, shellIDSelector) {
 			b.shellID = s.Value
 			break
 		}
@@ -157,29 +160,31 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 		return err
 	}
 
-	// Enforce the correct ResourceURI for PowerShell.
-	// Some servers might return the generic WinRS URI in the Create response,
-	// but subsequent commands must target the PowerShell URI.
-	// Enforce the correct ResourceURI for PowerShell.
-	// We use the configured URI (defaulting to Microsoft.PowerShell).
+	if epr == nil {
+		return errors.New("create returned no endpoint reference")
+	}
 	epr.ResourceURI = b.resourceURI
-
-	b.epr = epr
-	// Configure transport to use the new EPR
 	b.transport.Configure(b.client, epr, "")
-
-	// Extract ShellID from selectors for compatibility
-	for _, s := range epr.Selectors {
-		if s.Name == "ShellId" {
-			b.shellID = s.Value
+	var shell string
+	for _, sel := range epr.Selectors {
+		if sel.Name == shellIDSelector {
+			shell = sel.Value
 			break
 		}
 	}
-	b.opened = true
-
-	// 3. Open PSRP pool (skip handshake send as we did it in Create)
-	pool.SkipHandshakeSend = true
-	return pool.Open(ctx)
+	if shell == "" {
+		err = errors.New("create returned no ShellId")
+	} else {
+		pool.SkipHandshakeSend = true
+		err = pool.Open(ctx)
+	}
+	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return errors.Join(err, b.client.Delete(cleanup, epr))
+	}
+	b.epr, b.shellID, b.opened = epr, shell, true
+	return nil
 }
 
 // Close terminates all pipelines and closes the WSMan shell.
@@ -217,8 +222,6 @@ func (b *WSManBackend) SupportsPSRPKeepalive() bool {
 	return false
 }
 
-// PreparePipeline creates the WSMan command and returns a per-pipeline transport.
-
 // Disconnect disconnects the WSMan shell.
 func (b *WSManBackend) Disconnect(ctx context.Context) error {
 	b.mu.Lock()
@@ -255,49 +258,37 @@ func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellI
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.opened {
-		return nil // Already opened
+	if b.opened || b.closed || shellID == "" {
+		return errors.New("reattach requires a new backend and shell ID")
 	}
-
-	// 1. Get PSRP handshake fragments from pool (SessionCapability + ConnectRunspacePool)
-	connectFrags, err := pool.GetConnectHandshakeFragments()
+	frags, err := pool.GetConnectHandshakeFragments()
 	if err != nil {
 		return fmt.Errorf("get connect fragments: %w", err)
 	}
-	connectXML := base64.StdEncoding.EncodeToString(connectFrags)
-
-	// 2. Send WSMan Connect (NOT Reconnect) with PSRP data piggybacked
-	respData, err := b.client.Connect(ctx, shellID, connectXML)
+	payload := base64.StdEncoding.EncodeToString(frags)
+	var data []byte
+	if client, ok := b.client.(interface {
+		ConnectWithResourceURI(context.Context, string, string, string) ([]byte, error)
+	}); ok {
+		data, err = client.ConnectWithResourceURI(ctx, shellID, payload, b.resourceURI)
+	} else if b.resourceURI == wsman.ResourceURIPowerShell {
+		data, err = b.client.Connect(ctx, shellID, payload)
+	} else {
+		return errors.New("WSMan client cannot reattach to a custom resource URI")
+	}
 	if err != nil {
 		return fmt.Errorf("wsman connect: %w", err)
 	}
-
-	// 3. Reconstruct EPR for this session
-	b.epr = &wsman.EndpointReference{
-		ResourceURI: wsman.ResourceURIPowerShell,
-		Selectors: []wsman.Selector{
-			{Name: "ShellId", Value: shellID},
-		},
+	if err = pool.ProcessConnectResponse(data); err != nil {
+		return fmt.Errorf("process connect response: %w", err)
 	}
-	// Configure transport to use the new EPR
-	b.transport.Configure(b.client, b.epr, "")
-
-	b.shellID = shellID
-	b.opened = true
-	b.closed = false
-
-	// 4. Process the PSRP response data (contains CONNECT_RUNSPACEPOOL response + state)
-	if len(respData) > 0 {
-		if err := pool.ProcessConnectResponse(respData); err != nil {
-			return fmt.Errorf("process connect response: %w", err)
-		}
+	epr := &wsman.EndpointReference{ResourceURI: b.resourceURI, Selectors: []wsman.Selector{{Name: shellIDSelector, Value: shellID}}}
+	b.transport.Configure(b.client, epr, "")
+	if _, err := pool.ReceiveApplicationPrivateData(ctx); err != nil {
+		return fmt.Errorf("finish WSMan connect: %w", err)
 	}
-
-	// 5. Mark pool as opened
-	// Note: We do NOT start the dispatch loop here for WSMan.
-	// WSMan uses per-pipeline receive loops via runPipelineReceive with specific CommandId.
-	// The dispatch loop is for HvSocket where all data flows through one shared transport.
-	pool.ResumeOpened()
+	b.epr = epr
+	b.shellID, b.opened = shellID, true
 	return nil
 }
 
@@ -322,6 +313,10 @@ func (b *WSManBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline
 		return nil, nil, fmt.Errorf("create wsman command: %w", err)
 	}
 
+	if returnedID == "" {
+		return nil, nil, errors.New("create command returned no CommandId")
+	}
+
 	// 2. Register the pipeline ID → WSMan commandID mapping on the pool transport.
 	// This enables MultiplexedTransport.SendPipelineData to route PIPELINE_INPUT
 	// messages with the correct CommandId attribute in the WSMan <rsp:Stream> element.
@@ -333,18 +328,13 @@ func (b *WSManBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline
 	pipelineTransport := NewWSManTransport(b.client, b.epr, returnedID)
 	pipelineTransport.SetContext(ctx)
 
-	// 4. Setup cleanup function
-	cleanup := func() {
-		// Remove the pipeline mapping first
+	epr := b.epr
+	cleanup := sync.OnceFunc(func() {
 		b.transport.UnregisterPipeline(p.ID())
-
-		// Terminate the command on WSMan side.
-		// Derive from ctx so that if the parent is cancelled,
-		// we don't wait the full timeout.
-		cleanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = b.client.Signal(cleanCtx, b.epr, returnedID, wsman.SignalTerminate)
-	}
+		_ = b.client.Signal(cleanCtx, epr, returnedID, wsman.SignalTerminate)
+	})
 
 	// 4. Skip PSRP Invoke Send
 	// Since we sent the CreatePipeline message in the WSMan Command arguments,

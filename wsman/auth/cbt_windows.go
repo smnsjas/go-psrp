@@ -4,6 +4,8 @@ package auth
 
 import (
 	"encoding/binary"
+	"errors"
+	"math"
 )
 
 const (
@@ -21,11 +23,15 @@ const (
 // makeChannelBindings creates a SEC_CHANNEL_BINDINGS structure with the given certificate hash.
 // Per MS docs, the ApplicationData must include the "tls-server-end-point:" prefix.
 // See: https://learn.microsoft.com/en-us/windows/win32/api/sspi/ns-sspi-sec_channel_bindings
-func makeChannelBindings(certHash []byte) []byte {
+func makeChannelBindings(certHash []byte) ([]byte, error) {
 	// Pre-allocate buffer for header + prefix + hash
 	prefixLen := len(tlsServerEndPointPrefix)
-	appDataLen := prefixLen + len(certHash)
-	totalSize := secChannelBindingsHeaderSize + appDataLen
+	appDataLen := uint64(prefixLen) + uint64(len(certHash))
+	if appDataLen > math.MaxUint32-secChannelBindingsHeaderSize ||
+		appDataLen > math.MaxInt-secChannelBindingsHeaderSize {
+		return nil, errors.New("SSPI channel bindings exceed the buffer size limit")
+	}
+	totalSize := secChannelBindingsHeaderSize + int(appDataLen)
 
 	buf := make([]byte, totalSize)
 
@@ -40,5 +46,5 @@ func makeChannelBindings(certHash []byte) []byte {
 	copy(buf[secChannelBindingsHeaderSize:], tlsServerEndPointPrefix)
 	copy(buf[secChannelBindingsHeaderSize+prefixLen:], certHash)
 
-	return buf
+	return buf, nil
 }

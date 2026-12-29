@@ -3,456 +3,394 @@ package auth
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
-	"hash"
 	"io"
-	"log/slog"
+	"mime"
+	"net"
 	"net/http"
-	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/go-krb5/krb5/gssapi"
+
+	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
-// maxNegotiateRetries is the maximum number of authentication attempts.
-// This prevents infinite loops from malicious servers.
 const maxNegotiateRetries = 5
 
-// NegotiateAuth implements SPNEGO authentication using a pluggable SecurityProvider.
+// NegotiateAuth implements HTTP authentication using a pluggable SecurityProvider.
 type NegotiateAuth struct {
 	provider SecurityProvider
+	mu       sync.Mutex
+	used     bool
 }
 
-// NewNegotiateAuth creates a new Negotiate authenticator.
+// NewNegotiateAuth creates an authenticator that takes ownership of provider.
 func NewNegotiateAuth(provider SecurityProvider) *NegotiateAuth {
-	return &NegotiateAuth{
-		provider: provider,
-	}
+	return &NegotiateAuth{provider: provider}
 }
 
 // Name returns the scheme name.
 func (a *NegotiateAuth) Name() string {
-	return "Negotiate"
+	return authScheme(a.provider)
 }
 
-// Transport wraps the base transport with Negotiate authentication logic.
+// Transport consumes the provider and wraps base with connection-scoped authentication.
 func (a *NegotiateAuth) Transport(base http.RoundTripper) http.RoundTripper {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.used {
+		return &negotiateRoundTripper{closed: true}
+	}
+	a.used = true
 	return &negotiateRoundTripper{
-		base:     base,
+		base:     connectionAuthTransport(base),
 		provider: a.provider,
+		gate:     make(chan struct{}, 1),
 	}
 }
 
 type negotiateRoundTripper struct {
 	base     http.RoundTripper
 	provider SecurityProvider
-	mu       sync.Mutex
+	gate     chan struct{}
+	closed   bool
+	invalid  bool
+	conn     net.Conn
+	origin   string
 }
 
-// contextKey is a context key type.
 type contextKey string
 
-// ContextKeyChannelBindings is the context key for Channel Binding Token (CBT) data.
-// ContextKeyChannelBindings is the context key for Channel Binding Token (CBT) data.
+// ContextKeyChannelBindings is the context key for the TLS certificate hash.
 const ContextKeyChannelBindings = contextKey("ChannelBindings")
+const tlsChannelBindingKey = contextKey("TLSChannelBinding")
+const verifiedTLSContextKey = contextKey("VerifiedTLS")
 
-// WinRM multipart encryption constants
 const (
-	// winrmBoundary includes the -- prefix per pypsrp format
-	winrmBoundary     = "--Encrypted Boundary"
-	winrmProtocol     = "application/HTTP-SPNEGO-session-encrypted"
-	winrmContentType  = "multipart/encrypted;protocol=\"" + winrmProtocol + "\";boundary=\"Encrypted Boundary\""
-	winrmOriginalType = "application/soap+xml;charset=UTF-8"
+	winrmBoundary         = "Encrypted Boundary"
+	winrmProtocol         = "application/HTTP-SPNEGO-session-encrypted"
+	winrmKerberosProtocol = "application/HTTP-Kerberos-session-encrypted"
 )
 
-// wrapWinRMMultipart wraps encrypted data in WinRM's multipart/encrypted MIME format.
-// Returns the formatted body and Content-Type header.
-//
-// The encryptedPayload parameter is expected to already be in MS-WSMV format:
-// <SignatureLength 4><Signature><EncryptedDataLength 4><EncryptedData>
-//
-// This function wraps it in the WinRM multipart MIME structure:
-// --Boundary
-// Content-Type: application/HTTP-SPNEGO-session-encrypted
-// OriginalContent: type=...;Length=...
-// <blank line>
-// --Boundary
-// Content-Type: application/octet-stream
-// <encryptedPayload as-is - NO blank line before binary data!>
-// --Boundary--
-func wrapWinRMMultipart(encryptedPayload []byte, originalLen int) ([]byte, string) {
-	// Optimization: Pre-allocate buffer to avoid reallocations.
-	// Approximate size: headers (~200b) + payload + boundaries (~100b)
-	const overhead = 300
-	buf := bytes.NewBuffer(make([]byte, 0, len(encryptedPayload)+overhead))
-
-	// Part 1: Protocol header with OriginalContent
-	buf.WriteString(winrmBoundary)
-	buf.WriteString("\r\n")
-	buf.WriteString("Content-Type: ")
-	buf.WriteString(winrmProtocol)
-	buf.WriteString("\r\n")
-	buf.WriteString(fmt.Sprintf("OriginalContent: type=%s;Length=%d\r\n", winrmOriginalType, originalLen))
-	// NOTE: NO blank line after OriginalContent header!
-	// Windows WinRM expects the next boundary marker immediately.
-
-	// Part 2: Encrypted payload (already in MS-WSMV format from Wrap())
-	buf.WriteString(winrmBoundary)
-	buf.WriteString("\r\n")
-	buf.WriteString("Content-Type: application/octet-stream\r\n")
-	// NOTE: NO blank line after Content-Type for binary octet-stream!
-	// Windows WinRM expects binary data to start immediately after the header.
-
-	// Write the pre-formatted MS-WSMV payload as-is.
-	// Format: [SignatureLength 4][Signature][EncryptedDataLength 4][EncryptedData]
-	buf.Write(encryptedPayload)
-
-	// Final boundary marker
-	buf.WriteString(winrmBoundary)
-	buf.WriteString("--\r\n")
-
-	return buf.Bytes(), winrmContentType
-}
-
-// unwrapWinRMMultipart extracts encrypted payload from WinRM's multipart/encrypted format.
-func unwrapWinRMMultipart(body []byte) ([]byte, error) {
-	// Find content after "application/octet-stream" header
-	octetMarker := []byte("Content-Type: application/octet-stream")
-	octetIdx := bytes.Index(body, octetMarker)
-	if octetIdx == -1 {
-		// Fallback: might be raw encrypted data without multipart wrapper
-		return body, nil
-	}
-
-	// Find the end of the Content-Type line
-	lineEnd := bytes.Index(body[octetIdx:], []byte("\r\n"))
-	if lineEnd == -1 {
-		return nil, fmt.Errorf("malformed multipart: no CRLF after octet-stream header")
-	}
-	dataStart := octetIdx + lineEnd + 2 // Move past \r\n
-
-	// Optional blank line before binary data
-	if dataStart+2 <= len(body) && bytes.HasPrefix(body[dataStart:], []byte("\r\n")) {
-		dataStart += 2
-	}
-
-	// Find the final boundary marker
-	endBoundary := []byte("\r\n" + winrmBoundary + "--")
-	dataEnd := bytes.Index(body[dataStart:], endBoundary)
-	if dataEnd == -1 {
-		// Fallback if no leading CRLF before boundary
-		endBoundary = []byte(winrmBoundary + "--")
-		dataEnd = bytes.Index(body[dataStart:], endBoundary)
-	}
-	if dataEnd == -1 {
-		dataEnd = len(body) - dataStart
-	}
-
-	encryptedData := body[dataStart : dataStart+dataEnd]
-
-	return encryptedData, nil
-}
-
-func getCBTHash(state *tls.ConnectionState) []byte {
-	if len(state.PeerCertificates) == 0 {
-		return nil
-	}
-	cert := state.PeerCertificates[0]
-	// Use hash algorithm based on certificate signature algorithm per RFC 5929
-	var h hash.Hash
-	switch cert.SignatureAlgorithm {
-	case x509.SHA256WithRSA, x509.ECDSAWithSHA256, x509.SHA256WithRSAPSS:
-		h = sha256.New()
-	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
-		h = sha512.New384()
-	case x509.SHA512WithRSA, x509.ECDSAWithSHA512, x509.SHA512WithRSAPSS:
-		h = sha512.New()
-	default:
-		// Default to SHA256 for older algos (MD5, SHA1) or unknown
-		h = sha256.New()
-	}
-
-	h.Write(cert.Raw)
-	return h.Sum(nil)
-}
-
 func (rt *negotiateRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Check if this is an HTTP (not HTTPS) request with an already-established auth context
-	isHTTP := req.URL.Scheme == "http"
-	authComplete := rt.provider.Complete()
-
-	// Buffer the request body upfront so we can retry
-	var bodyBytes []byte
-	if req.Body != nil && req.ContentLength > 0 {
-		var err error
-		bodyBytes, err = io.ReadAll(req.Body)
-		_ = req.Body.Close() // Error intentionally ignored; body already read
-		if err != nil {
-			return nil, fmt.Errorf("read request body: %w", err)
+	if rt.requiresVerifiedTLS() {
+		if err := requireVerifiedTLS(req, rt.base); err != nil {
+			return nil, err
 		}
 	}
-
-	slog.Debug("Negotiate: Request details", "scheme", req.URL.Scheme, "authComplete", rt.provider.Complete(), "hasBody", len(bodyBytes) > 0)
-
-	// SPECIAL HANDLING FOR HTTP KERBEROS:
-	// We cannot simply encrypt headers and send. We must establish the security context first.
-	// If the context is NOT complete, we must trigger the auth flow with an empty body first.
-	// This is because the server sends the AP-REP (needed for mutual auth & session key) in the response.
-	// Only AFTER processing the AP-REP can we encrypt the real payload.
-	if isHTTP && !authComplete && len(bodyBytes) > 0 {
-		slog.Debug("Negotiate: HTTP pre-auth with body - Initiating HANDSHAKE-FIRST flow")
-
-		// 1. Create a "Handshake" request (shallow copy, empty body)
-		handshakeReq := req.Clone(req.Context())
-		handshakeReq.Body = http.NoBody
-		handshakeReq.ContentLength = 0
-		handshakeReq.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
-
-		// 2. Perform the authentication loop with this empty request
-		// This handles Step -> 401 -> Authorization -> 200/400 -> ProcessResponse (AP-REP)
-		handshakeResp, err := rt.roundTripInternal(handshakeReq, nil)
-		if err != nil {
-			return nil, fmt.Errorf("handshake failed: %w", err)
-		}
-
-		// 3. Close the handshake response body unless it's a real failure we should return
-		// If status is 200/OK, we discard it and proceed to send the REAL encrypted payload
-		if handshakeResp != nil {
-			if handshakeResp.StatusCode >= 400 {
-				slog.Error("Negotiate: Handshake returned error", "status", handshakeResp.Status)
-				return handshakeResp, nil
-			}
-			if handshakeResp.Body != nil {
-				_ = handshakeResp.Body.Close()
-			}
-		}
-		slog.Debug("Negotiate: Handshake complete", "authComplete", rt.provider.Complete())
-
-		// 4. Now that auth is supposedly complete, encrypt and send the real body
-		// We fall through to the logic below, which checks rt.provider.Complete()
+	body, err := requestBody(req)
+	if err != nil {
+		return nil, err
+	}
+	if rt.gate == nil {
+		return nil, net.ErrClosed
+	}
+	select {
+	case rt.gate <- struct{}{}:
+		defer func() { <-rt.gate }()
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	if rt.closed || rt.invalid {
+		return nil, net.ErrClosed
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	if err := rt.bindOrigin(req); err != nil {
+		return nil, err
 	}
 
-	// Internal helper executes the standard auth loop or encrypted send
-	return rt.roundTripInternal(req, bodyBytes)
+	resp, err := rt.exchange(req, body)
+	if errors.Is(err, errAuthenticationConnectionChanged) && !rt.invalid {
+		// The transport rejected the replacement connection before it wrote
+		// the request. Authenticate on a fresh connection and try it once.
+		return rt.exchange(req, body)
+	}
+	return resp, err
 }
 
-// roundTripInternal handles the standard auth loop logic
-func (rt *negotiateRoundTripper) roundTripInternal(req *http.Request, bodyBytes []byte) (*http.Response, error) {
-	// Check auth state again (it might have changed during handshake)
-	isHTTP := req.URL.Scheme == "http"
+func (rt *negotiateRoundTripper) bindOrigin(req *http.Request) error {
+	origin := req.URL.Scheme + "://" + req.URL.Host
+	if rt.origin != "" && rt.origin != origin {
+		return errors.New("cannot reuse authentication transport for a different origin")
+	}
+	if req.URL.Scheme != schemeHTTP && req.URL.Scheme != schemeHTTPS {
+		return errors.New("negotiate requires HTTP or HTTPS")
+	}
+	rt.origin = origin
+	return nil
+}
 
-	// For HTTP with established auth, encrypt the body BEFORE sending
-	// This applies if:
-	// 1. We are retrying after a successful handshake (above)
-	// 2. We are making subsequent requests on an already established context
-	if isHTTP && rt.provider.Complete() && len(bodyBytes) > 0 {
-		// Encrypt
-		rt.mu.Lock()
-		defer rt.mu.Unlock()
-		slog.Debug("Negotiate: POST-AUTH HTTP REQUEST - Encrypting body", "plainLen", len(bodyBytes))
+func authScheme(provider SecurityProvider) string {
+	if named, ok := provider.(interface{ authScheme() string }); ok {
+		return named.authScheme()
+	}
+	return schemeNegotiate
+}
 
-		encrypted, err := rt.provider.Wrap(bodyBytes)
-		if err != nil {
-			slog.Error("Negotiate: Encryption FAILED", "error", err)
-			return nil, fmt.Errorf("encrypt request body: %w", err)
+func (rt *negotiateRoundTripper) requiresVerifiedTLS() bool {
+	policy, ok := rt.provider.(interface{ requiresVerifiedTLS() bool })
+	return ok && policy.requiresVerifiedTLS()
+}
+
+func (rt *negotiateRoundTripper) exchange(req *http.Request, body []byte) (*http.Response, error) {
+	scheme, protocol := authScheme(rt.provider), winrmProtocol
+	if scheme == "Kerberos" {
+		protocol = winrmKerberosProtocol
+	}
+	if !rt.provider.Complete() {
+		resp, err := rt.authenticate(req, scheme)
+		if err != nil || resp != nil {
+			rt.invalidate()
+			return resp, err
 		}
-		slog.Debug("Negotiate: Encryption SUCCESS", "encryptedLen", len(encrypted))
+	}
 
-		// Wrap in WinRM multipart/encrypted format
-		multipartBody, contentType := wrapWinRMMultipart(encrypted, len(bodyBytes))
+	if req.URL.Scheme == schemeHTTP {
+		return rt.sendProtected(req, body, protocol)
+	}
+	resp, _, err := authRoundTrip(rt.base, requestWithBody(req, body), rt.conn)
+	if err != nil || resp.StatusCode == http.StatusUnauthorized {
+		rt.invalidate()
+	}
+	return resp, err
+}
 
-		// Update request with multipart body and Content-Type
-		req.Body = io.NopCloser(bytes.NewReader(multipartBody))
-		req.ContentLength = int64(len(multipartBody))
-		req.Header.Set("Content-Type", contentType)
-		req.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(bytes.NewReader(multipartBody)), nil
+func (rt *negotiateRoundTripper) authenticate(req *http.Request, scheme string) (*http.Response, error) {
+	var outgoing []byte
+	var firstTokenPeer *tls.ConnectionState
+	ctx := context.WithValue(req.Context(), ContextKeyIsHTTPS, req.URL.Scheme == schemeHTTPS)
+	for attempt := 0; attempt < maxNegotiateRetries; attempt++ {
+		// Authenticate using empty requests. An application request is sent
+		// once there is a mutually authenticated context on this connection.
+		probe := requestWithBody(req.WithContext(ctx), nil)
+		if len(outgoing) > 0 {
+			setAuthToken(probe, scheme, outgoing)
 		}
-
-		slog.Debug("Negotiate: Sending encrypted multipart request", "multipartLen", len(multipartBody))
-
-		// Send the encrypted request directly (skip auth loop)
-		resp, err := rt.base.RoundTrip(req)
+		resp, conn, err := authRoundTripWithPeer(rt.base, probe, rt.conn, firstTokenPeer)
+		firstTokenPeer = nil
 		if err != nil {
 			return nil, err
 		}
+		rt.conn = conn
+		offered, encoded := authChallenge(resp.Header, scheme)
 
-		// Check for error response
-		if resp.StatusCode >= 400 {
-			if resp.StatusCode == 500 {
-				slog.Debug("Negotiate: HTTP 500 response (possible timeout)", "status", resp.Status)
-			} else {
-				slog.Error("Negotiate: HTTP error response", "status", resp.Status)
-			}
+		if resp.StatusCode != http.StatusUnauthorized {
+			return rt.finishAuthentication(ctx, resp, scheme, encoded, len(outgoing) != 0)
 		}
 
-		// Check if response is encrypted (multipart/encrypted)
-		respContentType := resp.Header.Get("Content-Type")
-		isEncryptedResponse := strings.Contains(respContentType, "multipart/encrypted")
-
-		if isEncryptedResponse {
-			slog.Debug("Negotiate: Received encrypted response", "contentType", respContentType)
-			respBody, err := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if err != nil {
-				return nil, fmt.Errorf("read encrypted response: %w", err)
-			}
-
-			// Unwrap multipart
-			encryptedPayload, err := unwrapWinRMMultipart(respBody)
-			if err != nil {
-				return nil, fmt.Errorf("unwrap multipart: %w", err)
-			}
-			slog.Debug("Negotiate: Unwrapped multipart", "payloadLen", len(encryptedPayload))
-
-			// Decrypt payload
-			decrypted, err := rt.provider.Unwrap(encryptedPayload)
-			if err != nil {
-				slog.Error("Negotiate: Decryption FAILED", "error", err)
-				return nil, fmt.Errorf("decrypt response body: %w", err)
-			}
-			slog.Debug("Negotiate: Decryption SUCCESS", "decryptedLen", len(decrypted))
-
-			// Restore original response body
-			resp.Body = io.NopCloser(bytes.NewReader(decrypted))
-			resp.ContentLength = int64(len(decrypted))
-			resp.Header.Set("Content-Type", winrmOriginalType)
-		} else {
-			slog.Info("Negotiate: Received UNENCRYPTED response (unexpected for established Kerberos context?)", "status", resp.Status)
+		if offered == "" || (attempt > 0 && encoded == "") {
+			return resp, nil
 		}
+		drainAuthResponse(resp)
+		ctx, err = rt.challengeContext(ctx, resp.TLS, conn)
+		if err != nil {
+			return nil, err
+		}
+		incoming, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("decode %s challenge: %w", scheme, err)
+		}
+		outgoing, _, err = rt.provider.Step(ctx, incoming)
+		if err != nil {
+			return nil, fmt.Errorf("%s authentication step: %w", scheme, err)
+		}
+		if len(outgoing) == 0 {
+			return nil, fmt.Errorf("%s produced no response to the authentication challenge", scheme)
+		}
+		if attempt == 0 && len(incoming) == 0 {
+			// A bare challenge carries no security context. If the server
+			// closes its probe connection, begin on a fresh socket with the
+			// original channel binding. All later legs are connection-bound.
+			rt.conn = nil
+			firstTokenPeer = resp.TLS
+		}
+	}
+	return nil, fmt.Errorf("%s authentication failed after %d attempts", scheme, maxNegotiateRetries)
+}
 
+func (rt *negotiateRoundTripper) finishAuthentication(ctx context.Context, resp *http.Response, scheme, encoded string, sentToken bool) (*http.Response, error) {
+	if resp.StatusCode == http.StatusForbidden || (resp.StatusCode >= 300 && resp.StatusCode < 400) {
 		return resp, nil
 	}
-
-	// ---- LEGACY/STANDARD AUTH LOOP (HTTPS or Handshake) ----
-
-	// Capture TLS connection state for CBT if applicable
-	var cbtData []byte
-	trace := &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			if info.Conn == nil {
-				slog.Warn("GotConn returned nil connection")
-				return
-			}
-			if tlsConn, ok := info.Conn.(*tls.Conn); ok {
-				state := tlsConn.ConnectionState()
-				cbtData = getCBTHash(&state)
-			}
-		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			if err != nil {
-				slog.Warn("TLS handshake failed", "error", err)
-				return
-			}
-			cbtData = getCBTHash(&state)
-		},
+	drainAuthResponse(resp)
+	if !rt.provider.Complete() && sentToken && encoded != "" {
+		if err := rt.provider.ProcessResponse(ctx, scheme+" "+encoded); err != nil {
+			return nil, fmt.Errorf("verify final %s token: %w", scheme, err)
+		}
 	}
-	ctx := httptrace.WithClientTrace(req.Context(), trace)
+	if !sentToken || !rt.provider.Complete() {
+		return nil, fmt.Errorf("%s authentication did not complete", scheme)
+	}
+	return nil, nil
+}
 
-	// Traditional challenge-response flow:
-	// 1. First request without token
-	// 2. Get 401 + Negotiate challenge
-	// 3. Generate token and send
-	// 4. Get 200 (or mutual auth response)
+func (rt *negotiateRoundTripper) challengeContext(ctx context.Context, tlsState *tls.ConnectionState, conn net.Conn) (context.Context, error) {
+	verified := tlsState != nil && len(tlsState.VerifiedChains) > 0 && conn != nil
+	if rt.requiresVerifiedTLS() && !verified {
+		return nil, errors.New("expected a verified TLS connection for the Negotiate challenge")
+	}
+	if tlsState == nil {
+		return ctx, nil
+	}
+	if conn == nil {
+		return nil, errors.New("cannot bind authentication to the TLS connection")
+	}
+	binding, err := gssapi.NewChannelBindingTLSServerEndPointFromState(tlsState)
+	if err != nil {
+		return nil, fmt.Errorf("derive TLS channel binding: %w", err)
+	}
+	ctx = context.WithValue(ctx, tlsChannelBindingKey, binding)
+	ctx = context.WithValue(ctx, verifiedTLSContextKey, verified)
+	return context.WithValue(ctx, ContextKeyChannelBindings,
+		bytes.TrimPrefix(binding.ApplicationData, []byte("tls-server-end-point:"))), nil
+}
 
-	var clientToken []byte
-	var serverToken []byte
+func (rt *negotiateRoundTripper) sendProtected(req *http.Request, data []byte, protocol string) (*http.Response, error) {
+	// Windows SSPI can encrypt in place. Preserve the original SOAP body
+	// for a connection change detected before any request bytes are sent.
+	encrypted, err := rt.provider.Wrap(bytes.Clone(data))
+	if err != nil {
+		rt.invalidate()
+		return nil, fmt.Errorf("encrypt request body: %w", err)
+	}
+	body, contentType := wrapWinRMMultipart(encrypted, len(data), protocol)
+	sealedReq := requestWithBody(req, body)
+	sealedReq.Header.Set(headerContentType, contentType)
 
-	// Bounded retry loop for multi-leg SPNEGO (supports NTLM which needs 3 legs)
-	for attempt := 0; attempt < maxNegotiateRetries; attempt++ {
-		// Clone request to avoid data races
-		reqClone := req.Clone(ctx)
-		if bodyBytes != nil {
-			reqClone.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-			reqClone.ContentLength = int64(len(bodyBytes))
-		}
-
-		// Add auth header if we have a token from provider
-		if clientToken != nil {
-			authHeaderValue := fmt.Sprintf("Negotiate %s", base64.StdEncoding.EncodeToString(clientToken))
-			slog.Debug("Sending Authorization header", "length", len(authHeaderValue), "tokenB64Len", len(base64.StdEncoding.EncodeToString(clientToken)))
-			reqClone.Header.Set("Authorization", authHeaderValue)
-		}
-
-		// Execute request
-		resp, err := rt.base.RoundTrip(reqClone)
-		if err != nil {
-			return nil, err
-		}
-		if len(cbtData) == 0 && resp != nil && resp.TLS != nil {
-			cbtData = getCBTHash(resp.TLS)
-		}
-		slog.Debug("Negotiate: CBT status", "cbtLen", len(cbtData), "respTLS", resp != nil && resp.TLS != nil)
-
-		// Success - return response
-		if resp.StatusCode != http.StatusUnauthorized {
-			// Authentication complete!
-			// Process mutual auth token only once per context.
-			if !rt.provider.Complete() {
-				authHeader := resp.Header.Get("WWW-Authenticate")
-				if authHeader != "" && strings.Contains(strings.ToLower(authHeader), "negotiate") {
-					parts := strings.SplitN(authHeader, " ", 2)
-					if len(parts) == 2 {
-						serverTokenBytes, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
-						if len(serverTokenBytes) > 0 {
-							slog.Debug("Negotiate: Processing final mutual auth token")
-							if err := rt.provider.ProcessResponse(ctx, authHeader); err != nil {
-								slog.Warn("Negotiate: Failed to process final mutual auth token", "error", err)
-							}
-						}
-					}
-				}
-			}
-			return resp, nil
-		}
-
-		// Check for Negotiate header in 401 response
-		authHeader := resp.Header.Get("WWW-Authenticate")
-		if !strings.Contains(strings.ToLower(authHeader), "negotiate") {
-			// Not a Negotiate challenge, return as-is
-			return resp, nil
-		}
-
-		// Extract server token if present
-		serverToken = nil
-		parts := strings.SplitN(authHeader, " ", 2)
-		if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
-			token, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
-			if decodeErr == nil {
-				serverToken = token
-			}
-		}
-
-		// If we already sent a token and server returns bare "Negotiate", auth was rejected
-		if attempt > 0 && serverToken == nil {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("negotiate authentication rejected: server returned 401 with bare Negotiate after receiving our token")
-		}
-
-		// Generate our response token (after capturing CBT)
-		var continueNeeded bool
-		stepCtx := ctx
-		if len(cbtData) > 0 {
-			stepCtx = context.WithValue(ctx, ContextKeyChannelBindings, cbtData)
-		}
-		clientToken, continueNeeded, err = rt.provider.Step(stepCtx, serverToken)
-		if err != nil {
-			_ = resp.Body.Close()
-			return nil, fmt.Errorf("negotiate step failed: %w", err)
-		}
-
-		// Close response body before retry
+	resp, _, err := authRoundTrip(rt.base, sealedReq, rt.conn)
+	if err != nil {
+		rt.invalidate()
+		return nil, err
+	}
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get(headerContentType))
+	if mediaType != "multipart/encrypted" {
 		_ = resp.Body.Close()
+		rt.invalidate()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, errors.New("received an unprotected success response on a protected WinRM connection")
+		}
+		// Preserve the HTTP status. Unprotected error bodies cannot represent
+		// authenticated SOAP faults or establish a command's outcome.
+		resp.Body = http.NoBody
+		resp.ContentLength = 0
+		return resp, nil
+	}
+	if err := rt.decryptResponse(resp, protocol); err != nil {
+		rt.invalidate()
+		return nil, err
+	}
+	return resp, nil
+}
 
-		// If no more steps needed and we already sent a token, we're done
-		if !continueNeeded && attempt > 0 {
+func (rt *negotiateRoundTripper) decryptResponse(resp *http.Response, protocol string) error {
+	body, err := transport.ReadResponseBody(resp, transport.MaxWireResponseSize)
+	_ = resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("read encrypted response: %w", err)
+	}
+	_, params, err := mime.ParseMediaType(resp.Header.Get(headerContentType))
+	if err != nil || !strings.EqualFold(params["protocol"], protocol) || params["boundary"] != winrmBoundary {
+		return errors.New("invalid encrypted WinRM response content type")
+	}
+	payload, err := unwrapWinRMMultipart(body)
+	if err != nil {
+		return err
+	}
+	decrypted, err := rt.provider.Unwrap(payload)
+	if err != nil {
+		return fmt.Errorf("decrypt response body: %w", err)
+	}
+	if len(decrypted) > transport.MaxEnvelopeSize {
+		return transport.ErrResponseTooLarge
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(decrypted))
+	resp.ContentLength = int64(len(decrypted))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(decrypted)))
+	resp.Header.Set(headerContentType, transport.ContentTypeSOAP)
+	return nil
+}
+
+func (rt *negotiateRoundTripper) invalidate() {
+	rt.CloseIdleConnections()
+	rt.conn = nil
+	if resetter, ok := rt.provider.(interface{ reset() error }); ok {
+		if resetter.reset() == nil {
+			return
+		}
+	}
+	rt.invalid = true
+}
+
+func (rt *negotiateRoundTripper) CloseIdleConnections() {
+	closeIdleConnections(rt.base)
+}
+
+func (rt *negotiateRoundTripper) Close() error {
+	if rt.gate == nil {
+		return nil
+	}
+	rt.gate <- struct{}{}
+	defer func() { <-rt.gate }()
+	if rt.closed {
+		return nil
+	}
+	rt.closed = true
+	rt.conn = nil
+	rt.CloseIdleConnections()
+	return rt.provider.Close()
+}
+
+// MS-WSMV puts the binary data directly after the part header. A MIME
+// writer would insert an empty line that some WinRM servers reject.
+func wrapWinRMMultipart(encrypted []byte, originalLen int, protocol string) ([]byte, string) {
+	body := bytes.NewBuffer(make([]byte, 0, len(encrypted)+300))
+	fmt.Fprintf(body, "--%s\r\nContent-Type: %s\r\nOriginalContent: type=%s;Length=%d\r\n",
+		winrmBoundary, protocol, transport.ContentTypeSOAP, originalLen)
+	fmt.Fprintf(body, "--%s\r\nContent-Type: application/octet-stream\r\n", winrmBoundary)
+	body.Write(encrypted)
+	fmt.Fprintf(body, "--%s--\r\n", winrmBoundary)
+	contentType := fmt.Sprintf("multipart/encrypted;protocol=%q;boundary=%q", protocol, winrmBoundary)
+	return body.Bytes(), contentType
+}
+
+func unwrapWinRMMultipart(body []byte) ([]byte, error) {
+	line, rest, ok := bytes.Cut(body, []byte("\r\n"))
+	if !ok || !isWinRMBoundary(line) {
+		return nil, errors.New("encrypted WinRM response is missing its opening boundary")
+	}
+	metadataStart := len(rest)
+	for {
+		line, rest, ok = bytes.Cut(rest, []byte("\r\n"))
+		if !ok || metadataStart-len(rest) > 64<<10 {
+			return nil, errors.New("encrypted WinRM response is missing its binary part")
+		}
+		if isWinRMBoundary(line) {
 			break
 		}
 	}
+	line, data, ok := bytes.Cut(rest, []byte("\r\n"))
+	if !ok || !bytes.EqualFold(bytes.TrimSpace(line), []byte("Content-Type: application/octet-stream")) {
+		return nil, errors.New("invalid encrypted WinRM binary part header")
+	}
+	data = bytes.TrimPrefix(data, []byte("\r\n"))
+	data = bytes.TrimSuffix(data, []byte("\r\n"))
+	data, ok = bytes.CutSuffix(data, []byte(winrmBoundary+"--"))
+	if ok {
+		data, ok = bytes.CutSuffix(bytes.TrimRight(data, " \t"), []byte("--"))
+	}
+	if !ok {
+		return nil, errors.New("encrypted WinRM response is missing its closing boundary")
+	}
+	return data, nil
+}
 
-	return nil, fmt.Errorf("negotiate authentication failed after %d attempts", maxNegotiateRetries)
+func isWinRMBoundary(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("--")) && string(bytes.TrimSpace(line[2:])) == winrmBoundary
 }

@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -133,7 +134,7 @@ func TestHTTPTransport_WithProxy(t *testing.T) {
 	tests := []struct {
 		name     string
 		proxyURL string
-		wantNil  bool // true if Proxy should be nil (direct)
+		wantNil  bool
 	}{
 		{"empty uses defaults", "", false},
 		{"direct bypasses proxy", "direct", true},
@@ -149,17 +150,65 @@ func TestHTTPTransport_WithProxy(t *testing.T) {
 				t.Fatal("transport is not *http.Transport")
 			}
 
-			if tt.proxyURL == "direct" {
-				if httpTransport.Proxy != nil {
-					t.Error("expected Proxy to be nil for 'direct'")
-				}
-			} else if tt.proxyURL != "" {
-				// For explicit proxy, verify it's set
-				if httpTransport.Proxy == nil {
-					t.Error("expected Proxy to be set for explicit URL")
-				}
+			if (httpTransport.Proxy == nil) != tt.wantNil {
+				t.Fatalf("Proxy is nil = %t, want %t", httpTransport.Proxy == nil, tt.wantNil)
 			}
-			// For empty string, we don't check - it uses http.ProxyFromEnvironment (default behavior)
 		})
+	}
+}
+
+func TestHTTPTransportInvalidProxy(t *testing.T) {
+	const badProxy = "socks5://proxy-user:secret@proxy.example.com"
+	if err := ValidateProxyURL(badProxy); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("invalid proxy validation error = %v", err)
+	}
+	tr := NewHTTPTransport(WithProxy(badProxy))
+	if _, err := tr.Post(context.Background(), "https://example.test", nil); err == nil ||
+		strings.Contains(err.Error(), "secret") {
+		t.Fatalf("invalid proxy request error = %v", err)
+	}
+}
+
+func TestHTTPTransportRefusesRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("WSMan client followed a redirect")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	tr := NewHTTPTransport()
+	_, err := tr.Post(context.Background(), origin.URL, []byte("<request/>"))
+	var status *HTTPStatusError
+	if !errors.As(err, &status) || status.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("redirect error = %v", err)
+	}
+}
+
+func TestReadResponseBodyLimit(t *testing.T) {
+	for _, test := range []struct {
+		contentLength int64
+		wantError     bool
+		reply         string
+	}{
+		{contentLength: -1, reply: "1234"},
+		{contentLength: -1, reply: "12345", wantError: true},
+		{contentLength: 5, reply: "12345", wantError: true},
+	} {
+		body := strings.NewReader(test.reply)
+		resp := &http.Response{Body: io.NopCloser(body), ContentLength: test.contentLength}
+		data, err := ReadResponseBody(resp, 4)
+		if test.wantError {
+			if data != nil || !errors.Is(err, ErrResponseTooLarge) {
+				t.Fatalf("oversized response result = %q, %v", data, err)
+			}
+			if test.contentLength > 4 && body.Len() != len(test.reply) {
+				t.Fatal("started reading a response with an oversized Content-Length")
+			}
+		} else if err != nil || string(data) != test.reply {
+			t.Fatalf("limit-sized response result = %q, %v", data, err)
+		}
 	}
 }

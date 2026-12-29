@@ -2,9 +2,16 @@ package client
 
 import (
 	"testing"
+
+	"github.com/smnsjas/go-psrp/wsman"
 )
 
 func TestBuildResourceURI(t *testing.T) {
+	const (
+		jeaConfiguration = "JEAMaintenance"
+		jeaURI           = "http://schemas.microsoft.com/powershell/JEAMaintenance"
+		explicitURI      = "http://schemas.microsoft.com/powershell/Custom"
+	)
 	tests := []struct {
 		name string
 		cfg  Config
@@ -13,36 +20,36 @@ func TestBuildResourceURI(t *testing.T) {
 		{
 			name: "Default",
 			cfg:  Config{},
-			want: "http://schemas.microsoft.com/powershell/Microsoft.PowerShell",
+			want: wsman.ResourceURIPowerShell,
 		},
 		{
 			name: "Custom ConfigurationName",
 			cfg: Config{
-				ConfigurationName: "JEAMaintenance",
+				ConfigurationName: jeaConfiguration,
 			},
-			want: "http://schemas.microsoft.com/powershell/JEAMaintenance",
+			want: jeaURI,
 		},
 		{
 			name: "ResourceURI Override",
 			cfg: Config{
-				ConfigurationName: "JEAMaintenance",
-				ResourceURI:       "http://schemas.microsoft.com/powershell/Custom",
+				ConfigurationName: jeaConfiguration,
+				ResourceURI:       explicitURI,
 			},
-			want: "http://schemas.microsoft.com/powershell/Custom",
+			want: explicitURI,
 		},
 		{
 			name: "Invalid ConfigurationName with Slash",
 			cfg: Config{
 				ConfigurationName: "Path/Traversal",
 			},
-			want: "http://schemas.microsoft.com/powershell/Microsoft.PowerShell", // fallback
+			want: wsman.ResourceURIPowerShell, // fallback
 		},
 		{
 			name: "Invalid ConfigurationName with Backslash",
 			cfg: Config{
 				ConfigurationName: "Path\\Traversal",
 			},
-			want: "http://schemas.microsoft.com/powershell/Microsoft.PowerShell", // fallback
+			want: wsman.ResourceURIPowerShell, // fallback
 		},
 	}
 

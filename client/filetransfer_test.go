@@ -1,11 +1,14 @@
 package client
 
 import (
+	"context"
 	"testing"
 	"time"
 )
 
 func TestValidatePaths(t *testing.T) {
+	const localPath = "/tmp/file.txt"
+	const absoluteWindowsPath = `C:\file.txt`
 	tests := []struct {
 		name        string
 		localPath   string
@@ -14,44 +17,44 @@ func TestValidatePaths(t *testing.T) {
 	}{
 		{
 			name:        "valid_absolute_paths",
-			localPath:   "/tmp/file.txt",
+			localPath:   localPath,
 			remotePath:  "C:\\Users\\admin\\file.txt",
 			expectError: false,
 		},
 		{
 			name:        "valid_unc_path",
-			localPath:   "/tmp/file.txt",
+			localPath:   localPath,
 			remotePath:  "\\\\server\\share\\file.txt",
 			expectError: false,
 		},
 		{
 			name:        "empty_local_path",
 			localPath:   "",
-			remotePath:  "C:\\file.txt",
+			remotePath:  absoluteWindowsPath,
 			expectError: true,
 		},
 		{
 			name:        "empty_remote_path",
-			localPath:   "/tmp/file.txt",
+			localPath:   localPath,
 			remotePath:  "",
 			expectError: true,
 		},
 		{
 			name:        "relative_remote_path",
-			localPath:   "/tmp/file.txt",
+			localPath:   localPath,
 			remotePath:  "file.txt",
 			expectError: true,
 		},
 		{
 			name:        "remote_path_with_traversal",
-			localPath:   "/tmp/file.txt",
+			localPath:   localPath,
 			remotePath:  "C:\\Users\\..\\Windows\\file.txt",
 			expectError: true,
 		},
 		{
 			name:        "local_path_with_traversal",
 			localPath:   "/tmp/../etc/file.txt",
-			remotePath:  "C:\\file.txt",
+			remotePath:  absoluteWindowsPath,
 			expectError: true,
 		},
 	}
@@ -64,44 +67,6 @@ func TestValidatePaths(t *testing.T) {
 			}
 			if !tt.expectError && err != nil {
 				t.Errorf("Unexpected error for %s: %v", tt.name, err)
-			}
-		})
-	}
-}
-
-func TestSanitizeForPowerShell(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "no_quotes",
-			input:    "simple string",
-			expected: "simple string",
-		},
-		{
-			name:     "single_quote",
-			input:    "it's a string",
-			expected: "it''s a string",
-		},
-		{
-			name:     "multiple_quotes",
-			input:    "can't won't don't",
-			expected: "can''t won''t don''t",
-		},
-		{
-			name:     "path_with_quote",
-			input:    "C:\\Users\\O'Brien\\file.txt",
-			expected: "C:\\Users\\O''Brien\\file.txt",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := sanitizeForPowerShell(tt.input)
-			if result != tt.expected {
-				t.Errorf("Expected %q, got %q", tt.expected, result)
 			}
 		})
 	}
@@ -182,7 +147,9 @@ func TestTokenBucket_RateLimit(t *testing.T) {
 
 	start := time.Now()
 	needed := 512
-	tb.Wait(needed)
+	if err := tb.wait(t.Context(), needed); err != nil {
+		t.Fatal(err)
+	}
 	elapsed := time.Since(start)
 
 	// Since it starts empty, first Wait(needed) should block until 'needed' tokens are generated.
@@ -216,7 +183,9 @@ func TestTokenBucket_Burst(t *testing.T) {
 
 	// Force internal update by calling Wait(0) or checking state if visible.
 	// Wait(0) triggers the refill logic.
-	tb.Wait(0)
+	if err := tb.wait(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
 
 	if tb.tokens > capacity {
 		t.Errorf("Tokens %f exceeded capacity %f", tb.tokens, capacity)
@@ -224,5 +193,14 @@ func TestTokenBucket_Burst(t *testing.T) {
 	// Should be close to capacity (full)
 	if tb.tokens < capacity-1.0 {
 		t.Errorf("Tokens %f should be full (capacity %f)", tb.tokens, capacity)
+	}
+}
+
+func TestTokenBucketCancellation(t *testing.T) {
+	tb := newTokenBucket(1, 100)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if err := tb.wait(ctx, 100); err != context.DeadlineExceeded {
+		t.Fatalf("wait returned %v", err)
 	}
 }
