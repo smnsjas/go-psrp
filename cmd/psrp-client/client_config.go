@@ -25,6 +25,8 @@ func (o *options) clientConfig(pass, detectedCache string) client.Config {
 	cfg.WSManOptions = o.wsmanOptions
 	cfg.HvSocketOptions = o.hvOptions
 	cfg.KeepAliveInterval = o.keepAlive
+	cfg.KeepAliveTimeout = o.keepAliveTimeout
+	cfg.KeepAliveFailureLimit = o.keepAliveFailures
 	cfg.IdleTimeout = o.idleTimeout
 	cfg.EnableCBT = o.enableCBT
 	cfg.MaxRunspaces = o.maxRunspaces

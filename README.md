@@ -445,16 +445,25 @@ cfg.UseTLS = true
 
 ### Keepalive & Timeouts
 
-Configure session timeouts and keepalive mechanism:
+PowerShell Direct keepalives are disabled by default. With a positive
+interval, each probe waits for its own reply. A busy guest reporting zero
+free runspaces is responsive and resets the failure count. A failed write
+or a missed reply counts once. After three consecutive failures the client
+marks the session unhealthy and closes its socket so blocked operations can
+exit. Reconnect explicitly or use the existing automatic reconnection policy.
+
+Only one probe runs at a time. Allow enough time for the guest to reply
+during heavy workloads. The timeout includes the write and the reply.
+WSMan uses its own transport mechanisms.
 
 ```go
 cfg := client.DefaultConfig()
 // ... auth settings ...
 
-// How often to send PSRP keepalive messages (default: 0/disabled)
-// Recommended for long-running scripts on HvSocket or unstable networks.
-// (For WSMan, this is disabled as it uses protocol-level keepalives)
+// PowerShell Direct
 cfg.KeepAliveInterval = 30 * time.Second
+cfg.KeepAliveTimeout = 10 * time.Second
+cfg.KeepAliveFailureLimit = 3
 
 // WSMan Shell Idle Timeout (ISO8601 duration string)
 // Defaults to "PT30M" (30 minutes) if unset.
@@ -656,6 +665,8 @@ Direct uses a socket and reports timings without an HTTP count.
 | `-configname` | PowerShell configuration name | - |
 | `-loglevel` | Log level (`debug`, `info`, `warn`, `error`) | - |
 | `-keepalive` | HVSocket keepalive interval (e.g., `30s`) | `0` (disabled) |
+| `-keepalive-timeout` | PowerShell Direct time limit per probe, including the reply | `10s` |
+| `-keepalive-failures` | Consecutive failures before the client closes the unresponsive socket | `3` |
 | `-idle-timeout` | WSMan Shell idle timeout (ISO8601, e.g. `PT1H`) | `PT30M` |
 | `-max-runspaces` | Maximum concurrent pipelines | `1` |
 | `-sessionid` | Explicit session ID for testing persistence | - |

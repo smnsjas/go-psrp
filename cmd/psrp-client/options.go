@@ -57,6 +57,8 @@ type options struct {
 	restoreSession                      string
 	logLevel                            string
 	keepAlive                           time.Duration
+	keepAliveTimeout                    time.Duration
+	keepAliveFailures                   int
 	idleTimeout                         string
 	enableCBT                           bool
 	testConcurrency                     int
@@ -145,6 +147,8 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.StringVar(&o.restoreSession, "restore-session", "", "Restore session state from file")
 	flags.StringVar(&o.logLevel, "loglevel", "", "Log level: debug, info, warn, error (empty = no logging)")
 	flags.DurationVar(&o.keepAlive, "keepalive", 0, "Keepalive interval (e.g. 30s). 0 to disable.")
+	flags.DurationVar(&o.keepAliveTimeout, "keepalive-timeout", 0, "PowerShell Direct probe timeout including reply (default 10s)")
+	flags.IntVar(&o.keepAliveFailures, "keepalive-failures", 0, "Consecutive failed probes before closing the session (default 3)")
 	flags.StringVar(&o.idleTimeout, "idle-timeout", "", "WSMan shell idle timeout (ISO8601 duration, e.g. PT1H, PT30M)")
 	flags.BoolVar(&o.enableCBT, "cbt", false, "Enable Channel Binding Tokens (CBT) for NTLM (Extended Protection)")
 	flags.IntVar(&o.testConcurrency, "test-concurrency", 0, "Test the semaphore with N concurrent built-in commands")
@@ -216,7 +220,9 @@ func (o *options) validateTransportOptions() int {
 		fmt.Fprintf(os.Stderr, "Pipeline channel capacity must be between 0 and %d\n", pipeline.MaxChannelCapacity)
 	case o.openTimeout < 0 || o.channelTimeout < 0:
 		fmt.Fprintln(os.Stderr, "Open and channel timeouts must be nonnegative")
-	case !o.useHvSocket && o.hvOptions != (hvsock.Options{}):
+	case min(o.keepAlive, o.keepAliveTimeout) < 0 || o.keepAliveFailures < 0:
+		fmt.Fprintln(os.Stderr, "Keepalive settings must be nonnegative")
+	case !o.useHvSocket && (o.hvOptions != (hvsock.Options{}) || o.keepAliveTimeout != 0 || o.keepAliveFailures != 0):
 		fmt.Fprintln(os.Stderr, "PowerShell Direct options require -hvsocket")
 	case o.useHvSocket && o.wsmanOptions != (wsman.RequestOptions{}):
 		fmt.Fprintln(os.Stderr, "WSMan locale and timeout options cannot be used with -hvsocket")

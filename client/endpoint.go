@@ -50,12 +50,11 @@ func (c *Config) validateSessionLimits() error {
 	if c.PipelineChannelCapacity < 0 || c.PipelineChannelCapacity > pipeline.MaxChannelCapacity {
 		return fmt.Errorf("pipeline channel capacity must be between 0 and %d", pipeline.MaxChannelCapacity)
 	}
-	if c.MaxMessageBytes < 0 || c.MaxOutputBytes < 0 ||
-		min(c.Timeout, c.RunspaceOpenTimeout, c.KeepAliveInterval, c.PipelineChannelTimeout) < 0 {
+	if c.MaxMessageBytes < 0 || c.MaxOutputBytes < 0 || c.KeepAliveFailureLimit < 0 ||
+		min(c.Timeout, c.RunspaceOpenTimeout, c.KeepAliveInterval, c.KeepAliveTimeout, c.PipelineChannelTimeout) < 0 {
 		return errors.New("negative session limit or timeout")
 	}
-	if c.MaxRunspaces < 0 || c.MaxRunspaces > math.MaxInt32 ||
-		c.MaxConcurrentCommands < 0 || c.MaxConcurrentCommands > math.MaxInt32 {
+	if min(c.MaxRunspaces, c.MaxConcurrentCommands) < 0 || max(c.MaxRunspaces, c.MaxConcurrentCommands) > math.MaxInt32 {
 		return errors.New("runspace limit must fit a nonnegative PSRP Int32")
 	}
 	if c.Retry != nil && c.Retry.Enabled && c.Retry.MaxAttempts < 1 {

@@ -18,8 +18,8 @@ github.com/gorilla/sessions v1.4.0 h1:kpIYOp/oi6MG/p5PgxApU8srsSw9tuFbt46Lt7auzq
 github.com/gorilla/sessions v1.4.0/go.mod h1:FLWm50oby91+hl7p/wRxDth9bWSuk0qVL2emc7lT5ik=
 github.com/smnsjas/go-ntlm-cbt v0.0.0-20260108200318-21a2243a4ddc h1:B5RIuBjpqR3wyDcXsxyQhOsexPGI5/UKIIJm8f1AXRc=
 github.com/smnsjas/go-ntlm-cbt v0.0.0-20260108200318-21a2243a4ddc/go.mod h1:RX0oZzxPLsNlqOD4wEvFg1UNLlBbpQNJHvfs9pOLJSs=
-github.com/smnsjas/go-psrpcore v0.1.0 h1:N2Q+bwOtcy9xO2NvgNtn6D2dXkwiDYICEOT8mmKX+1w=
-github.com/smnsjas/go-psrpcore v0.1.0/go.mod h1:gWjgkKfilAE57xpFbK6AqYcXj0XadR21Tt02Q4m5V5M=
+github.com/smnsjas/go-psrpcore v0.1.1-0.20261229185003-9b9448314381 h1:5V1fg7TADqCYxDKTCcTrdYCEVcy0FHwoXzxxWiBhqE4=
+github.com/smnsjas/go-psrpcore v0.1.1-0.20261229185003-9b9448314381/go.mod h1:gWjgkKfilAE57xpFbK6AqYcXj0XadR21Tt02Q4m5V5M=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
