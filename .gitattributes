@@ -1,0 +1,5 @@
+# Keep Go's generated module files stable on Windows checkouts.
+go.mod text eol=lf
+go.sum text eol=lf
+.go-version text eol=lf
+*.sh text eol=lf

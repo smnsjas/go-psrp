@@ -228,7 +228,7 @@ func TestSendMulti_DataIntegrity(t *testing.T) {
 	}
 }
 
-// TestSendMulti_ContextCancellation verifies that a cancelled context
+// TestSendMulti_ContextCancellation verifies that a canceled context
 // prevents sending.
 func TestSendMulti_ContextCancellation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -245,7 +245,7 @@ func TestSendMulti_ContextCancellation(t *testing.T) {
 	items := [][]byte{[]byte("a"), []byte("b")}
 	err := client.SendMulti(ctx, dummyEPR(), "cmd-id", "stdin", items)
 	if err == nil {
-		t.Fatal("SendMulti() should fail with cancelled context")
+		t.Fatal("SendMulti() should fail with canceled context")
 	}
 	if !strings.Contains(err.Error(), "context canceled") {
 		t.Errorf("error = %v, want context canceled", err)

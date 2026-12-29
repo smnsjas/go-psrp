@@ -552,7 +552,7 @@ Before implementation, we reviewed go-psrpcore against expert critique (Gemini).
 
 ### Critical Bug: StartDispatchLoop()
 
-**Location:** `/Users/jasonsimons/Projects/go-psrp/client/client.go:Execute()`
+**Location:** `client/client.go:Execute()`
 
 **Bug:** `StartDispatchLoop()` is called every time Execute() runs instead of once at Connect().
 

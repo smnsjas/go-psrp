@@ -12,7 +12,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/smnsjas/go-psrp/client"
@@ -20,11 +23,15 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	// Parse flags
 	server := flag.String("server", "", "Target server hostname")
 	user := flag.String("user", "", "Username for authentication")
 	domain := flag.String("domain", "", "Domain for NTLM authentication")
-	useTLS := flag.Bool("tls", false, "Use HTTPS (port 5986)")
+	useTLS := flag.Bool("tls", true, "Use HTTPS (port 5986)")
 	useNTLM := flag.Bool("ntlm", false, "Use NTLM authentication")
 	insecure := flag.Bool("insecure", false, "Skip TLS certificate verification")
 	concurrent := flag.Int("concurrent", 3, "Number of concurrent commands to run")
@@ -36,26 +43,21 @@ func main() {
 
 	flag.Parse()
 
-	if (*server == "" && !*useHvSocket) || *user == "" {
-		fmt.Fprintln(os.Stderr, "Usage: psrp-demo -server hostname -user username [-tls] [-ntlm] [-insecure] [-concurrent N]")
-		fmt.Fprintln(os.Stderr, "   OR: psrp-demo -hvsocket -vmid <VMID> -user username [-configname name] [-concurrent N]")
-		os.Exit(1)
+	if !validDemoTarget(*server, *user, *useHvSocket, *vmID, *concurrent) {
+		return 2
 	}
 
-	if *useHvSocket && *vmID == "" {
-		fmt.Fprintln(os.Stderr, "Error: -vmid is required when using -hvsocket")
-		os.Exit(1)
+	password := os.Getenv("PSRP_PASSWORD")
+	if password == "" {
+		fmt.Fprint(os.Stderr, "Password: ")
+		passwordBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading password: %v\n", err)
+			return 1
+		}
+		password = string(passwordBytes)
 	}
-
-	// Read password
-	fmt.Print("Password: ")
-	passwordBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Println()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading password: %v\n", err)
-		os.Exit(1)
-	}
-	password := string(passwordBytes)
 
 	// Build config
 	cfg := client.DefaultConfig()
@@ -64,11 +66,8 @@ func main() {
 	cfg.Domain = *domain
 	cfg.UseTLS = *useTLS
 	cfg.InsecureSkipVerify = *insecure
-	cfg.MaxConcurrentCommands = *concurrent
+	cfg.MaxRunspaces = *concurrent
 
-	if *useTLS {
-		cfg.Port = 5986
-	}
 	if *useNTLM {
 		cfg.AuthType = client.AuthNTLM
 	}
@@ -78,29 +77,72 @@ func main() {
 		cfg.Transport = client.TransportHvSocket
 		cfg.VMID = *vmID
 		cfg.ConfigurationName = *configName
-		cfg.Domain = *domain // Use provided domain or "."
 	}
 
+	return runDemo(*server, cfg)
+}
+
+func validDemoTarget(server, user string, useHvSocket bool, vmID string, concurrent int) bool {
+	if (server == "" && !useHvSocket) || user == "" {
+		fmt.Fprintln(os.Stderr, "Usage: psrp-demo -server hostname -user username [-tls] [-ntlm] [-insecure] [-concurrent N]")
+		fmt.Fprintln(os.Stderr, "   OR: psrp-demo -hvsocket -vmid <VMID> -user username [-configname name] [-concurrent N]")
+		return false
+	}
+
+	if useHvSocket && vmID == "" {
+		fmt.Fprintln(os.Stderr, "Error: -vmid is required when using -hvsocket")
+		return false
+	}
+	if concurrent <= 0 {
+		fmt.Fprintln(os.Stderr, "Error: -concurrent must be positive")
+		return false
+	}
+	return true
+}
+
+func runDemo(server string, cfg client.Config) (status int) {
 	// Create client
-	c, err := client.New(*server, cfg)
+	c, err := client.New(server, cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error creating client: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	// Connect
-	ctx := context.Background()
-	fmt.Printf("Connecting to %s...\n", c.Endpoint())
-
-	if err := c.Connect(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "Error connecting: %v\n", err)
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := c.Close(cleanup); err != nil {
+			fmt.Fprintf(os.Stderr, "Error closing session: %v\n", err)
+			status = 1
+		}
+	}()
+	target := c.Endpoint()
+	if cfg.Transport == client.TransportHvSocket {
+		target = cfg.VMID
 	}
-	defer c.Close(ctx)
+	fmt.Printf("Connecting to %s...\n", target)
+
+	connect, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	err = c.Connect(connect)
+	cancel()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error connecting: %v\n", err)
+		return 1
+	}
 
 	fmt.Println("Connected!")
-	fmt.Printf("\n=== Concurrent Execution Demo (max %d concurrent) ===\n\n", *concurrent)
+	if err := runCommands(ctx, c, cfg.MaxRunspaces); err != nil {
+		fmt.Fprintf(os.Stderr, "%v.\n", err)
+		return 1
+	}
+	return 0
+}
 
+func runCommands(ctx context.Context, c *client.Client, concurrent int) error {
+	fmt.Printf("\n=== Concurrent Execution Demo (max %d concurrent) ===\n\n", concurrent)
 	// Define test commands
 	commands := []struct {
 		name   string
@@ -115,21 +157,26 @@ func main() {
 
 	// Run commands concurrently
 	var wg sync.WaitGroup
+	var failures atomic.Int64
 	start := time.Now()
 
 	for i, cmd := range commands {
-		wg.Add(1)
-		go func(idx int, name, script string) {
-			defer wg.Done()
+		wg.Go(func() {
 
 			cmdStart := time.Now()
-			fmt.Printf("[%d] Starting: %s\n", idx+1, name)
+			fmt.Printf("[%d] Starting: %s\n", i+1, cmd.name)
 
-			result, err := c.Execute(ctx, script)
+			result, err := c.Execute(ctx, cmd.script)
 			elapsed := time.Since(cmdStart)
 
 			if err != nil {
-				fmt.Printf("[%d] ERROR: %s - %v (%.2fs)\n", idx+1, name, err, elapsed.Seconds())
+				failures.Add(1)
+				fmt.Fprintf(os.Stderr, "[%d] ERROR: %s - %v (%.2fs)\n", i+1, cmd.name, err, elapsed.Seconds())
+				return
+			}
+			if result == nil || result.HadErrors {
+				failures.Add(1)
+				fmt.Fprintf(os.Stderr, "[%d] ERROR: %s reported a PowerShell error (%.2fs)\n", i+1, cmd.name, elapsed.Seconds())
 				return
 			}
 
@@ -139,11 +186,14 @@ func main() {
 				output = fmt.Sprintf("%v", result.Output[0])
 			}
 
-			fmt.Printf("[%d] Done: %s = %s (%.2fs)\n", idx+1, name, output, elapsed.Seconds())
-		}(i, cmd.name, cmd.script)
+			fmt.Printf("[%d] Done: %s = %s (%.2fs)\n", i+1, cmd.name, output, elapsed.Seconds())
+		})
 	}
 
 	wg.Wait()
+	if count := failures.Load(); count > 0 {
+		return fmt.Errorf("%d of %d commands failed", count, len(commands))
+	}
 	totalElapsed := time.Since(start)
 
 	fmt.Printf("\n=== All %d commands completed in %.2fs ===\n", len(commands), totalElapsed.Seconds())
@@ -151,4 +201,5 @@ func main() {
 	// If running sequentially, it would take ~5x longer
 	// With multiplexing, commands overlap
 	fmt.Println("\nMultiplexing allows commands to run in parallel on a single connection!")
+	return nil
 }

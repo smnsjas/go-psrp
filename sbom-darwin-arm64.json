@@ -1,0 +1,332 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Azure/go-ntlmssp"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "97e14cfc410c6f453d41913b98a3440f0e4cbb798589a6b618a3a84d2b0d0cfc"
+        }
+      ],
+      "name": "github.com/Azure/go-ntlmssp",
+      "purl": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.1.1"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-crypt/x"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "48aeb8d91f7b4ff0f20d1be6f051aee42af6cf7ac7e7f995f80c5ceef7b63cbd"
+        }
+      ],
+      "name": "github.com/go-crypt/x",
+      "purl": "pkg:golang/github.com/go-crypt/x@v0.4.17?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.4.17"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-krb5/krb5"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "93375746c97c064df9044c3aa0205ee7fff2bf0df8b7d2b3a7ffac64447886ad"
+        }
+      ],
+      "name": "github.com/go-krb5/krb5",
+      "purl": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.1.1-0.20261218194813-94d81ea43056"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/go-krb5/x"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "31d0ae35a2065b37fe8cbcd586f3eb7a730ab54600f013c310bb02af58569fe0"
+        }
+      ],
+      "name": "github.com/go-krb5/x",
+      "purl": "pkg:golang/github.com/go-krb5/x@v0.4.1?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.4.1"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/google/uuid"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "348bda24330eb231c0f27d630212d2833ac0cf2d4782bfa136b6f9edefbde05d"
+        }
+      ],
+      "name": "github.com/google/uuid",
+      "purl": "pkg:golang/github.com/google/uuid@v1.6.0?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v1.6.0"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-ntlm-cbt"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "079448b818e9a91df0c83717b31c9084eb1ec4f188e7f50a208266f1fd405d17"
+        }
+      ],
+      "name": "github.com/smnsjas/go-ntlm-cbt",
+      "purl": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.0.0-20260108200318-21a2243a4ddc"
+    },
+    {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-psrpcore"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "562084a2eb67c7f809d5bff6facf2ab5d79b2ce9a7dd0bc0fd24d458351bc5ea"
+        }
+      ],
+      "name": "github.com/smnsjas/go-psrpcore",
+      "purl": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.0.0-20261222202358-b45ae2bac801"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/crypto@v0.62.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7e77c119e0d333b00b798a28f3c55b024b2829f5ac70e6c23a252f22601bc19a"
+        }
+      ],
+      "name": "golang.org/x/crypto",
+      "purl": "pkg:golang/golang.org/x/crypto@v0.62.0?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.62.0"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1a241b239488b0f2ba8a3bc76c425371c1df569bb535e50ece4d88d288e453fb"
+        }
+      ],
+      "name": "golang.org/x/sys",
+      "purl": "pkg:golang/golang.org/x/sys@v0.51.0?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.51.0"
+    },
+    {
+      "bom-ref": "pkg:golang/golang.org/x/term@v0.49.0?type=module",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a16dca56500d8a3757102e796e0a1a35d51e3f94703e3dd695f73e238d6adfe5"
+        }
+      ],
+      "name": "golang.org/x/term",
+      "purl": "pkg:golang/golang.org/x/term@v0.49.0?goarch=arm64&goos=darwin&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v0.49.0"
+    }
+  ],
+  "dependencies": [
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+        "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module",
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+        "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
+        "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+        "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client"
+    },
+    {
+      "ref": "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module",
+        "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+        "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module"
+    },
+    {
+      "ref": "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
+        "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+      ],
+      "ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
+        "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+      ],
+      "ref": "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
+    },
+    {
+      "ref": "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+    },
+    {
+      "dependsOn": [
+        "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
+      ],
+      "ref": "pkg:golang/golang.org/x/term@v0.49.0?type=module"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?type=module#cmd/psrp-client",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/smnsjas/go-psrp"
+        }
+      ],
+      "name": "github.com/smnsjas/go-psrp",
+      "properties": [
+        {
+          "name": "cdx:gomod:build:env:CGO_ENABLED",
+          "value": "0"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOARCH",
+          "value": "arm64"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOOS",
+          "value": "darwin"
+        },
+        {
+          "name": "cdx:gomod:build:env:GOVERSION",
+          "value": "go1.27.5"
+        }
+      ],
+      "purl": "pkg:golang/github.com/smnsjas/go-psrp@0.0.0?goarch=arm64&goos=darwin&type=module#cmd/psrp-client",
+      "type": "application",
+      "version": "0.0.0"
+    },
+    "tools": [
+      {
+        "externalReferences": [
+          {
+            "type": "vcs",
+            "url": "https://github.com/CycloneDX/cyclonedx-gomod"
+          },
+          {
+            "type": "website",
+            "url": "https://cyclonedx.org"
+          }
+        ],
+        "hashes": [
+          {
+            "alg": "MD5",
+            "content": "02cb472c9502f79875cbc0a2dff33fd9"
+          },
+          {
+            "alg": "SHA-1",
+            "content": "c73ab9dd40e461e009e8ab8155d82b94f5e2e0a5"
+          },
+          {
+            "alg": "SHA-256",
+            "content": "1dfcf2b0e670a996dcc2cd8b691fe066f0891bfc6a019f7968aacb92727dbe1a"
+          },
+          {
+            "alg": "SHA-384",
+            "content": "d36d59cc1031ebdd9c09f6d60ed3c7a89bdffbd854106c54221811405276be7ce87bad53768e2fb763ef82999556a007"
+          },
+          {
+            "alg": "SHA-512",
+            "content": "cfebcc46a1fc716104182e1d1ddbcd53c4d427e1cabdc7ac1b820cff258e5b753fba3b9c545e719012477bf8f305c8ec26f3b79404d1c20d47c4a225adfc4e4b"
+          }
+        ],
+        "name": "cyclonedx-gomod",
+        "vendor": "CycloneDX",
+        "version": "v1.12.0"
+      }
+    ]
+  },
+  "specVersion": "1.6",
+  "version": 1
+}

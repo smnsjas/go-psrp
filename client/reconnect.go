@@ -18,6 +18,8 @@ type reconnectManager struct {
 	mu        sync.Mutex
 	running   bool
 	stopCh    chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
 	stoppedCh chan struct{}
 }
 
@@ -40,6 +42,7 @@ func (rm *reconnectManager) start() {
 	}
 
 	rm.running = true
+	rm.ctx, rm.cancel = context.WithCancel(context.Background())
 	rm.stopCh = make(chan struct{})
 	rm.stoppedCh = make(chan struct{})
 
@@ -53,7 +56,11 @@ func (rm *reconnectManager) stop() {
 		rm.mu.Unlock()
 		return
 	}
-	close(rm.stopCh)
+	if rm.cancel != nil {
+		rm.cancel()
+		rm.cancel = nil
+		close(rm.stopCh)
+	}
 	stoppedCh := rm.stoppedCh
 	rm.mu.Unlock()
 
@@ -97,35 +104,30 @@ func (rm *reconnectManager) checkAndReconnect() {
 
 	// Log reconnection attempt (NIST SP 800-92)
 	rm.client.mu.Lock()
-	if rm.client.securityLogger != nil {
-		rm.client.securityLogger.LogReconnection(SubtypeReconnAttempt, OutcomeSuccess, SeverityInfo, map[string]any{
-			"reason": "unhealthy_state",
-		})
-	}
+	logger := rm.client.securityLogger
 	rm.client.mu.Unlock()
+	if logger != nil {
+		logger.LogReconnection(SubtypeReconnAttempt, OutcomeAttempt, SeverityInfo, nil)
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), rm.client.config.Timeout)
+	ctx, cancel := context.WithTimeout(rm.ctx, rm.client.config.Timeout)
 	defer cancel()
 
 	err := rm.attemptReconnectWithBackoff(ctx)
 	if err != nil {
-		rm.client.logError("Reconnect: all attempts failed: %v", err)
+		rm.client.logError("Reconnect: all attempts failed (%T)", err)
 		// Log exhausted (NIST SP 800-92)
-		rm.client.mu.Lock()
-		if rm.client.securityLogger != nil {
-			rm.client.securityLogger.LogReconnection(SubtypeReconnExhausted, OutcomeFailure, SeverityError, map[string]any{
-				"error": err.Error(),
+		if logger != nil {
+			logger.LogReconnection(SubtypeReconnExhausted, OutcomeFailure, SeverityError, map[string]any{
+				detailFailed: true,
 			})
 		}
-		rm.client.mu.Unlock()
 	} else {
 		rm.client.logInfo("Reconnect: successfully reconnected")
 		// Log success (NIST SP 800-92)
-		rm.client.mu.Lock()
-		if rm.client.securityLogger != nil {
-			rm.client.securityLogger.LogReconnection(SubtypeReconnSuccess, OutcomeSuccess, SeverityInfo, nil)
+		if logger != nil {
+			logger.LogReconnection(SubtypeReconnSuccess, OutcomeSuccess, SeverityInfo, nil)
 		}
-		rm.client.mu.Unlock()
 	}
 }
 
@@ -153,7 +155,7 @@ func (rm *reconnectManager) attemptReconnectWithBackoff(ctx context.Context) err
 		}
 
 		lastErr = err
-		rm.client.logWarn("Reconnect: attempt %d failed: %v", attempt, err)
+		rm.client.logWarn("Reconnect: attempt %d failed (%T)", attempt, err)
 
 		// Don't wait after the last attempt
 		if rm.policy.MaxAttempts > 0 && attempt >= rm.policy.MaxAttempts {
@@ -185,6 +187,10 @@ func (rm *reconnectManager) attemptReconnect(ctx context.Context) error {
 	c := rm.client
 
 	c.mu.Lock()
+	if c.closed || rm != c.reconnectMgr {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	shellID := ""
 	if c.backend != nil {
 		shellID = c.backend.ShellID()
@@ -194,7 +200,7 @@ func (rm *reconnectManager) attemptReconnect(ctx context.Context) error {
 	// Always use Reconnect, not Connect.
 	// Connect() checks c.connected and returns nil if already connected,
 	// but Reconnect() properly resets the pool even when c.connected is true.
-	return c.Reconnect(ctx, shellID)
+	return c.reconnect(ctx, shellID, rm)
 }
 
 // calculateBackoff returns the delay with optional jitter.

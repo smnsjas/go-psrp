@@ -2,86 +2,59 @@
 
 This document outlines security considerations and best practices when using the go-psrp library.
 
-## Fixed Security Issues
+## Credentials and logging
 
-### 1. Credential Logging Prevention (Fixed)
-
-**Issue**: Prior versions logged entire PowerShell scripts which could expose credentials in logs.
-
-**Fix**: The library now automatically sanitizes scripts before logging using `sanitizeScriptForLogging()`:
-
-- Scripts containing sensitive patterns (password, credential, secret, apikey, etc.) are redacted
-- Long scripts are truncated to 100 characters
-- The full script is never logged to prevent accidental credential exposure
-
-**Recommendation**: When debugging, avoid using sensitive data in scripts or disable detailed logging.
-
-### 2. Script Injection Prevention (Fixed)
-
-**Issue**: `ExecuteAsync()` for HvSocket transport was vulnerable to PowerShell injection through unescaped user input.
-
-**Fix**: User scripts are now encoded separately using Base64 encoding before execution via `-EncodedCommand`, preventing injection attacks.
-
-**Recommendation**: Always use the library's built-in execution methods rather than constructing PowerShell commands manually.
+Avoid putting credentials in source code or command-line arguments, where they
+may be retained in shell history or process listings. Prefer a secret store,
+prompted CLI input, environment variables, or an existing Kerberos ticket.
+Avoid embedding secrets in scripts and review logging configuration before
+using debug-level logs.
 
 ## Security Features
 
 ### TLS Configuration
 
-The library enforces secure TLS settings by default:
+The client defaults to verified HTTPS and TLS 1.2 or newer:
 
 - **Minimum TLS version**: TLS 1.2
 - **Certificate validation**: Enabled by default
-- **InsecureSkipVerify**: Only for testing, displays prominent warnings
-
-```go
-// Secure - certificate validation enabled
-cfg := client.DefaultConfig()
-cfg.UseTLS = true
-cfg.Port = 5986
-
-// Insecure - only for testing!
-cfg.InsecureSkipVerify = true  // Displays warning
-```
+- Disabling verification prevents the use of Basic, NTLM and explicit channel binding.
 
 ### Authentication Options
 
 The library supports multiple authentication methods with different security characteristics:
 
-1. **Kerberos** (Recommended for domain environments)
-   - Uses strong cryptography
-   - Supports Single Sign-On (SSO)
-   - No password in memory/logs
-
-2. **NTLM with Channel Binding Tokens (CBT)**
-   - Protects against relay attacks
-   - Enable with `cfg.EnableCBT = true` (requires HTTPS)
-
-3. **Basic Authentication** (Only over HTTPS)
-   - Simple but requires HTTPS
-   - Displays warning if used over HTTP
+1. **Kerberos** is strict Kerberos, with no NTLM fallback. Windows uses the
+   Kerberos SSP; other platforms use the pure Go upstream Kerberos library.
+2. **Negotiate** requires a mutually authenticated Kerberos exchange on
+   Windows. If the default system Kerberos configuration is absent,
+   explicit password credentials without a cache or keytab can fall back to
+   NTLM over verified HTTPS. Use `AuthKerberos` to disallow this.
+3. **NTLM** requires verified HTTPS. Enable channel binding with `cfg.EnableCBT = true`.
+4. **Basic** requires verified HTTPS.
 
 ```go
-// Recommended: Kerberos with SSO
+// Windows Kerberos with the current user
+cfg := client.DefaultConfig()
 cfg.AuthType = client.AuthKerberos
-cfg.CCachePath = "/tmp/krb5cc_1000"
 
-// Good: NTLM with CBT over HTTPS
+// Explicit NTLM over verified HTTPS
 cfg.AuthType = client.AuthNTLM
 cfg.EnableCBT = true
 cfg.UseTLS = true
 
-// Avoid: Basic auth over HTTP
-// (Automatically warns if not using TLS)
+// Never use Basic over HTTP.
 ```
 
 ### Session State Protection
 
-Session state files are created with restricted permissions (0600) to prevent unauthorized access:
+Save state in a private, trusted directory. State files use owner-only
+permissions on Unix. On Windows, restrict the directory ACL. State holds
+session identifiers and the mapping between pipelines and remote commands.
+Use the same endpoint and configuration when restoring.
 
 ```go
-// State file created with mode 0600 (owner read/write only)
-err := client.SaveState("/path/to/state.json")
+err := c.SaveState("/path/to/state.json")
 ```
 
 ## Best Practices
@@ -95,7 +68,7 @@ cfg.Port = 5986
 cfg.InsecureSkipVerify = false  // Default, ensure cert validation
 ```
 
-### 2. Enable Extended Protection When Using NTLM
+### 2. Use NTLM only when required
 
 ```go
 cfg.AuthType = client.AuthNTLM
@@ -176,8 +149,8 @@ if err != nil {
 
 - [ ] TLS enabled (`cfg.UseTLS = true`)
 - [ ] Certificate validation enabled (`cfg.InsecureSkipVerify = false`)
-- [ ] Using strongest available authentication (Kerberos > NTLM+CBT > NTLM > Basic)
-- [ ] CBT enabled for NTLM (`cfg.EnableCBT = true`)
+- [ ] Use `AuthKerberos` when NTLM fallback must be forbidden
+- [ ] CBT enabled when using NTLM (`cfg.EnableCBT = true`)
 - [ ] Credentials not hardcoded in source code
 - [ ] Logging level appropriate for environment
 - [ ] Session state files protected (0600 permissions)

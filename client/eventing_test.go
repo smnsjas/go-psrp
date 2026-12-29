@@ -28,6 +28,7 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 	// This test simulates the full loop: Subscribe -> Pull (Event) -> Pull (Empty) -> Close (Unsubscribe)
 
 	step := 0
+	unsubscribes := 0
 	mock := &MockHTTPTransport{
 		RoundTripFunc: func(req *http.Request) (*http.Response, error) {
 			bodyBytes, _ := io.ReadAll(req.Body)
@@ -41,7 +42,10 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 				}, nil
 			}
 
-			if strings.Contains(body, "Subscribe") {
+			if strings.Contains(body, "<wse:Subscribe ") {
+				if !strings.Contains(body, "<wse:Expires>PT1H</wse:Expires>") {
+					t.Error("Subscribe did not send the requested one-hour expiry")
+				}
 				return returnOK(`
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wse="http://schemas.xmlsoap.org/ws/2004/08/eventing">
   <s:Body>
@@ -53,7 +57,7 @@ func TestSubscribe_Lifecycle(t *testing.T) {
     </wse:SubscribeResponse>
   </s:Body>
 </s:Envelope>`)
-			} else if strings.Contains(body, "Pull") {
+			} else if strings.Contains(body, "<wsen:Pull ") {
 				step++
 				if step == 1 {
 					// First pull: Return an event
@@ -79,7 +83,8 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 </s:Envelope>`)
 				}
 			} else if strings.Contains(body, "Unsubscribe") {
-				return returnOK(`<s:Envelope/>`)
+				unsubscribes++
+				return returnOK("")
 			}
 
 			return nil, fmt.Errorf("unexpected request: %s", body)
@@ -87,11 +92,11 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 	}
 
 	cfg := Config{
-		Username: "user",
-		Password: "pass",
+		Username: testUsername,
+		Password: testPassword,
 		AuthType: AuthBasic,
 	}
-	c, err := New("http://server", cfg)
+	c, err := New("https://server", cfg)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -112,14 +117,33 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sub, err := c.Subscribe(ctx, "query", SubscribeOptions{PollInterval: 10 * time.Millisecond})
+	sub, err := c.Subscribe(ctx, "query", SubscribeOptions{PollInterval: 10 * time.Millisecond, Expires: time.Hour})
 	if err != nil {
 		// If Subscribe failed, print why
 		t.Fatalf("Subscribe: %v", err)
 	}
-	defer sub.Close()
+	defer func() { _ = sub.Close() }()
 
-	// Wait for 1st event
+	assertSubscriptionEvent(t, sub)
+
+	cancel()
+	select {
+	case <-sub.done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription did not finish after caller cancellation")
+	}
+	// Close converges with caller cancellation and reports the cleanup result.
+	err = sub.Close()
+	if err != nil {
+		t.Errorf("Close failed: %v", err)
+	}
+	if unsubscribes != 1 {
+		t.Fatalf("Unsubscribe requests = %d, want 1", unsubscribes)
+	}
+}
+
+func assertSubscriptionEvent(t *testing.T, sub *EventSubscription) {
+	t.Helper()
 	select {
 	case ev := <-sub.Events:
 		if !strings.Contains(string(ev), "Hello") {
@@ -130,21 +154,15 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Timeout waiting for event")
 	}
-
-	// Wait for clean close
-	err = sub.Close()
-	if err != nil {
-		t.Errorf("Close failed: %v", err)
-	}
 }
 
 func TestSubscribe_InputValidation(t *testing.T) {
 	cfg := Config{
-		Username: "user",
-		Password: "pass",
+		Username: testUsername,
+		Password: testPassword,
 		AuthType: AuthBasic,
 	}
-	c, _ := New("http://server", cfg)
+	c, _ := New("https://server", cfg)
 
 	// Huge query
 	hugeQuery := strings.Repeat("A", 20000)

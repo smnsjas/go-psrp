@@ -1,10 +1,7 @@
 package auth
 
 import (
-	"encoding/base64"
-	"log"
 	"net/http"
-	"sync"
 )
 
 // BasicAuth implements HTTP Basic authentication.
@@ -22,8 +19,12 @@ func (a *BasicAuth) Name() string {
 	return "Basic"
 }
 
-// Transport wraps an http.RoundTripper with Basic authentication.
+// Transport requires a standard *http.Transport with verified HTTPS.
+// Configure proxies and trust roots on it before handing it to this method.
 func (a *BasicAuth) Transport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
 	return &basicTransport{
 		base:  base,
 		creds: a.creds,
@@ -32,28 +33,24 @@ func (a *BasicAuth) Transport(base http.RoundTripper) http.RoundTripper {
 
 // basicTransport adds Basic auth header to requests.
 type basicTransport struct {
-	base     http.RoundTripper
-	creds    Credentials
-	warnOnce sync.Once
+	base  http.RoundTripper
+	creds Credentials
 }
 
 // RoundTrip implements http.RoundTripper.
 func (t *basicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Warn if using Basic auth over non-HTTPS (credentials are easily readable)
-	if req.URL.Scheme != "https" {
-		t.warnOnce.Do(func() {
-			log.Printf("WARNING: Basic auth over non-HTTPS to %s - credentials not encrypted",
-				req.URL.Host)
-		})
+	if err := requireVerifiedTLS(req, t.base); err != nil {
+		return nil, err
 	}
 
 	// Clone the request to avoid mutating the original
 	reqCopy := req.Clone(req.Context())
 
-	// Build the basic auth value: base64(username:password)
-	auth := t.creds.Username + ":" + t.creds.Password
-	encoded := base64.StdEncoding.EncodeToString([]byte(auth))
-	reqCopy.Header.Set("Authorization", "Basic "+encoded)
+	reqCopy.SetBasicAuth(t.creds.Username, t.creds.Password)
 
 	return t.base.RoundTrip(reqCopy)
+}
+
+func (t *basicTransport) CloseIdleConnections() {
+	closeIdleConnections(t.base)
 }

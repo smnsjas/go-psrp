@@ -1,53 +1,74 @@
-//go:build windows
-
 package powershell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/outofproc"
+	"github.com/smnsjas/go-psrpcore/pipeline"
 )
 
 type hvOutOfProcAdapter struct {
-	transport    *outofproc.Transport
-	runspaceGUID uuid.UUID
+	transport *outofproc.Transport
+	socket    net.Conn
+	writeSlot chan struct{}
 
 	readMu   sync.Mutex
 	notifyCh chan struct{}
+	spaceCh  chan struct{}
 
-	pending [][]byte
-	closed  bool
-	readErr error
+	pending         [][]byte
+	pendingBytes    int
+	pendingOffset   int
+	maxPendingBytes int
+	closed          bool
+	readErr         error
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	readLoopDone chan struct{}
+	closeOnce    sync.Once
+	closeErr     error
 
-	handlerMu    sync.RWMutex
-	onCommandAck func(pipelineGUID uuid.UUID)
-	onCloseAck   func(psGuid uuid.UUID)
-	onSignalAck  func(psGuid uuid.UUID)
+	signalMu   sync.Mutex
+	signalAcks map[uuid.UUID]chan struct{}
 
 	readTimeout time.Duration
 }
 
-func newHvOutOfProcAdapter(transport *outofproc.Transport, runspaceGUID uuid.UUID, readTimeout time.Duration) *hvOutOfProcAdapter {
+const (
+	maxHvPendingBytes   = 4 << 20
+	maxHvPendingPackets = 256
+	hvWriteTimeout      = 30 * time.Second
+	hvStopTimeout       = 2 * time.Second
+)
+
+func newHvOutOfProcAdapter(
+	socket net.Conn, readTimeout time.Duration, maxPendingBytes int,
+) *hvOutOfProcAdapter {
 	adapterCtx, cancel := context.WithCancel(context.Background())
 	a := &hvOutOfProcAdapter{
-		transport:    transport,
-		runspaceGUID: runspaceGUID,
-		pending:      make([][]byte, 0, 16),
-		notifyCh:     make(chan struct{}, 1),
-		ctx:          adapterCtx,
-		cancel:       cancel,
-		readLoopDone: make(chan struct{}),
-		readTimeout:  readTimeout,
+		transport:       outofproc.NewTransportFromReadWriter(&hvPacketReadWriter{r: socket, w: socket}),
+		writeSlot:       make(chan struct{}, 1),
+		signalAcks:      make(map[uuid.UUID]chan struct{}),
+		socket:          socket,
+		maxPendingBytes: maxPendingBytes,
+		spaceCh:         make(chan struct{}, 1),
+		pending:         make([][]byte, 0, 16),
+		notifyCh:        make(chan struct{}, 1),
+		ctx:             adapterCtx,
+		cancel:          cancel,
+		readLoopDone:    make(chan struct{}),
+		readTimeout:     readTimeout,
 	}
 
 	go a.readLoop()
@@ -56,14 +77,10 @@ func newHvOutOfProcAdapter(transport *outofproc.Transport, runspaceGUID uuid.UUI
 
 func (a *hvOutOfProcAdapter) readLoop() {
 	defer func() {
-		close(a.readLoopDone)
 		a.readMu.Lock()
 		a.closed = true
 		a.readMu.Unlock()
-		select {
-		case a.notifyCh <- struct{}{}:
-		default:
-		}
+		close(a.readLoopDone)
 	}()
 
 	for {
@@ -75,117 +92,139 @@ func (a *hvOutOfProcAdapter) readLoop() {
 
 		packet, err := a.transport.ReceivePacket()
 		if err != nil {
-			a.readMu.Lock()
-			a.readErr = err
-			a.readMu.Unlock()
-			select {
-			case a.notifyCh <- struct{}{}:
-			default:
-			}
+			a.setReadError(err)
 			return
 		}
 
 		switch packet.Type {
 		case outofproc.PacketTypeData:
-			if err := a.transport.SendDataAck(packet.PSGuid); err != nil {
-				_ = err
+			if err := a.enqueue(packet.Data); err != nil {
+				a.setReadError(err)
+				return
 			}
-			a.readMu.Lock()
-			a.pending = append(a.pending, packet.Data)
+			// The Hyper-V server uses PowerShell's OutOfProcessMediatorBase.
+			// Only that server sends DataAck. Backpressure comes from enqueue.
+		case outofproc.PacketTypeSignalAck:
+			a.signalMu.Lock()
+			if ack := a.signalAcks[packet.PSGuid]; ack != nil {
+				select {
+				case ack <- struct{}{}:
+				default:
+				}
+			}
+			a.signalMu.Unlock()
+		case outofproc.PacketTypeClose:
+			_ = a.writePacket(a.ctx, func() error { return a.transport.SendCloseAck(packet.PSGuid) })
+		case outofproc.PacketTypeSignal:
+			_ = a.writePacket(a.ctx, func() error { return a.transport.SendSignalAck(packet.PSGuid) })
+		}
+	}
+}
+
+func (a *hvOutOfProcAdapter) setReadError(err error) {
+	a.readMu.Lock()
+	a.readErr = err
+	a.readMu.Unlock()
+}
+
+func (a *hvOutOfProcAdapter) enqueue(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) > a.maxPendingBytes {
+		return fmt.Errorf("HvSocket data packet exceeds %d bytes", a.maxPendingBytes)
+	}
+	for {
+		a.readMu.Lock()
+		if len(a.pending) < maxHvPendingPackets && len(data) <= a.maxPendingBytes-a.pendingBytes {
+			a.pending = append(a.pending, data)
+			a.pendingBytes += len(data)
 			a.readMu.Unlock()
 			select {
 			case a.notifyCh <- struct{}{}:
 			default:
 			}
-		case outofproc.PacketTypeCommandAck:
-			a.handlerMu.RLock()
-			handler := a.onCommandAck
-			a.handlerMu.RUnlock()
-			if handler != nil {
-				handler(packet.PSGuid)
-			}
-		case outofproc.PacketTypeCloseAck:
-			a.handlerMu.RLock()
-			handler := a.onCloseAck
-			a.handlerMu.RUnlock()
-			if handler != nil {
-				handler(packet.PSGuid)
-			}
-		case outofproc.PacketTypeSignalAck:
-			a.handlerMu.RLock()
-			handler := a.onSignalAck
-			a.handlerMu.RUnlock()
-			if handler != nil {
-				handler(packet.PSGuid)
-			}
-		case outofproc.PacketTypeClose:
-			if err := a.transport.SendCloseAck(packet.PSGuid); err != nil {
-				_ = err
-			}
-		case outofproc.PacketTypeSignal:
-			if err := a.transport.SendSignalAck(packet.PSGuid); err != nil {
-				_ = err
-			}
+			return nil
+		}
+		a.readMu.Unlock()
+		select {
+		case <-a.spaceCh:
+		case <-a.ctx.Done():
+			return a.ctx.Err()
 		}
 	}
 }
 
-func (a *hvOutOfProcAdapter) Read(p []byte) (n int, err error) {
-	a.readMu.Lock()
-	defer a.readMu.Unlock()
+func (a *hvOutOfProcAdapter) Read(p []byte) (int, error) {
+	return a.ReadContext(context.Background(), p)
+}
 
-	var deadline time.Time
+func (a *hvOutOfProcAdapter) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var timeout <-chan time.Time
 	if a.readTimeout > 0 {
-		deadline = time.Now().Add(a.readTimeout)
+		timer := time.NewTimer(a.readTimeout)
+		defer timer.Stop()
+		timeout = timer.C
 	}
 
-	for len(a.pending) == 0 && !a.closed && a.readErr == nil {
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		a.readMu.Lock()
+		if len(a.pending) > 0 {
+			whole := len(a.pending[0])
+			n := copy(p, a.pending[0][a.pendingOffset:])
+			a.pendingOffset += n
+			if a.pendingOffset == whole {
+				a.pendingOffset = 0
+				a.pending[0] = nil
+				a.pending = a.pending[1:]
+				a.pendingBytes -= whole
+			}
+			a.readMu.Unlock()
+			select {
+			case a.spaceCh <- struct{}{}:
+			default:
+			}
+			return n, nil
+		}
+		err, closed := a.readErr, a.closed
 		a.readMu.Unlock()
-
-		timer := time.NewTimer(1 * time.Second)
+		if err != nil {
+			return 0, err
+		}
+		if closed {
+			return 0, io.EOF
+		}
 		select {
 		case <-a.notifyCh:
-			if !timer.Stop() {
-				<-timer.C
-			}
-		case <-timer.C:
+		case <-a.readLoopDone:
+		case <-timeout:
+			return 0, fmt.Errorf("HvSocket read idle for %s: %w", a.readTimeout, os.ErrDeadlineExceeded)
+		case <-ctx.Done():
+			return 0, ctx.Err()
 		case <-a.ctx.Done():
-			timer.Stop()
-			a.readMu.Lock()
 			return 0, a.ctx.Err()
 		}
-
-		a.readMu.Lock()
-
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			if len(a.pending) > 0 || a.closed || a.readErr != nil {
-				break
-			}
-			return 0, fmt.Errorf("read timeout: no data received in %s", a.readTimeout)
-		}
 	}
-
-	if len(a.pending) > 0 {
-		n = copy(p, a.pending[0])
-		if n == len(a.pending[0]) {
-			a.pending = a.pending[1:]
-		} else {
-			a.pending[0] = a.pending[0][n:]
-		}
-		return n, nil
-	}
-
-	if a.readErr != nil {
-		return 0, a.readErr
-	}
-	if a.closed {
-		return 0, io.EOF
-	}
-	return 0, nil
 }
 
 func (a *hvOutOfProcAdapter) Write(p []byte) (int, error) {
-	err := a.transport.SendData(outofproc.NullGUID, p)
+	return a.WriteContext(context.Background(), p)
+}
+
+func (a *hvOutOfProcAdapter) WriteContext(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := a.ctx.Err(); err != nil {
+		return 0, err
+	}
+	err := a.writePacket(ctx, func() error { return a.transport.SendData(outofproc.NullGUID, p) })
 	if err != nil {
 		return 0, err
 	}
@@ -193,35 +232,163 @@ func (a *hvOutOfProcAdapter) Write(p []byte) (int, error) {
 }
 
 func (a *hvOutOfProcAdapter) SendCommand(pipelineGUID uuid.UUID) error {
-	return a.transport.SendCommand(pipelineGUID)
+	return a.writePacket(a.ctx, func() error { return a.transport.SendCommand(pipelineGUID) })
 }
 
 func (a *hvOutOfProcAdapter) SendPipelineData(pipelineGUID uuid.UUID, data []byte) error {
-	time.Sleep(2 * time.Millisecond)
-	return a.transport.SendData(pipelineGUID, data)
+	return a.SendPipelineDataContext(context.Background(), pipelineGUID, data)
 }
 
-// SendPipelineDataBatch sends multiple data slices for a pipeline.
-// For HvSocket, this sends each slice individually since the transport
-// is a persistent connection (no HTTP round-trip overhead to batch).
+func (a *hvOutOfProcAdapter) SendPipelineDataContext(ctx context.Context, pipelineGUID uuid.UUID, data []byte) error {
+	timer := time.NewTimer(2 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+	return a.writePacket(ctx, func() error { return a.transport.SendData(pipelineGUID, data) })
+}
+
+// SendPipelineDataBatch sends the slices as separate packets on one connection.
 func (a *hvOutOfProcAdapter) SendPipelineDataBatch(pipelineGUID uuid.UUID, dataSlices [][]byte) error {
+	return a.SendPipelineDataBatchContext(context.Background(), pipelineGUID, dataSlices)
+}
+
+func (a *hvOutOfProcAdapter) SendPipelineDataBatchContext(ctx context.Context, pipelineGUID uuid.UUID, dataSlices [][]byte) error {
 	for _, data := range dataSlices {
-		if err := a.SendPipelineData(pipelineGUID, data); err != nil {
+		if err := a.SendPipelineDataContext(ctx, pipelineGUID, data); err != nil {
 			return fmt.Errorf("send pipeline data batch: %w", err)
 		}
 	}
 	return nil
 }
 
-func (a *hvOutOfProcAdapter) SendSignal(pipelineGUID uuid.UUID) error {
-	return a.transport.SendSignal(pipelineGUID)
+// writePacket serializes all OutOfProc writes so each packet owns its socket
+// deadline. Waiting behind another packet also respects the caller's context.
+func (a *hvOutOfProcAdapter) writePacket(ctx context.Context, send func() error) error {
+	ctx, cancel := context.WithTimeout(ctx, hvWriteTimeout)
+	defer cancel()
+	select {
+	case a.writeSlot <- struct{}{}:
+		defer func() { <-a.writeSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.readLoopDone:
+		return io.ErrClosedPipe
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	a.readMu.Lock()
+	terminal := a.closed || a.readErr != nil
+	a.readMu.Unlock()
+	if terminal {
+		return io.ErrClosedPipe
+	}
+	deadline, _ := ctx.Deadline()
+	if err := a.socket.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = a.socket.SetWriteDeadline(time.Now())
+		close(interrupted)
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+	if err := send(); err != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	return nil
+}
+
+// stopFailedPipeline sends a command-scoped stop after a local failure. The
+// original request deadline is already expired in the cancellation case.
+func (a *hvOutOfProcAdapter) stopFailedPipeline(ctx context.Context, p *pipeline.Pipeline, active func() bool) error {
+	if p.State() != pipeline.StateFailed || a.ctx.Err() != nil || !active() {
+		return nil
+	}
+	select {
+	case <-a.readLoopDone:
+		return nil
+	default:
+	}
+	if err := p.Wait(); err != nil {
+		// The pinned core represents the server's Failed PSRP terminal state
+		// with these errors. There is no remote command left to stop then.
+		text := err.Error()
+		if text == "pipeline failed on server" || strings.HasPrefix(text, "pipeline failed: ") {
+			return nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), hvStopTimeout)
+	defer cancel()
+	return a.signalAndWait(ctx, p.ID(), active)
+}
+
+func (a *hvOutOfProcAdapter) signalAndWait(ctx context.Context, id uuid.UUID, active func() bool) error {
+	ack := make(chan struct{}, 1)
+	a.signalMu.Lock()
+	if a.signalAcks[id] != nil {
+		a.signalMu.Unlock()
+		return errors.New("HvSocket stop already pending")
+	}
+	a.signalAcks[id] = ack
+	a.signalMu.Unlock()
+	defer func() {
+		a.signalMu.Lock()
+		delete(a.signalAcks, id)
+		a.signalMu.Unlock()
+	}()
+
+	var sent bool
+	if err := a.writePacket(ctx, func() error {
+		// The backend can detach while the stop is queued behind another packet.
+		if !active() {
+			return nil
+		}
+		err := a.transport.SendSignal(id)
+		sent = err == nil
+		return err
+	}); err != nil || !sent {
+		return err
+	}
+	select {
+	case <-ack:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	case <-a.readLoopDone:
+		return io.ErrClosedPipe
+	}
 }
 
 func (a *hvOutOfProcAdapter) Close() error {
-	a.cancel()
-	select {
-	case <-a.readLoopDone:
-	case <-time.After(300 * time.Millisecond):
+	a.closeOnce.Do(func() {
+		a.cancel()
+		// Closing the underlying connection interrupts blocked packet reads and writes.
+		a.closeErr = a.socket.Close()
+		<-a.readLoopDone
+		a.readMu.Lock()
+		a.pending = nil
+		a.pendingBytes = 0
+		a.readMu.Unlock()
+	})
+	if errors.Is(a.closeErr, net.ErrClosed) {
+		return nil
 	}
-	return nil
+	return a.closeErr
 }

@@ -54,6 +54,21 @@ const (
 	SeverityCritical = "CRITICAL"
 )
 
+// Detail keys shared by audit producers and the metadata allowlist.
+const (
+	detailPoolID           = "pool_id"
+	detailOperation        = "operation"
+	detailTransport        = "transport"
+	detailBytesTransferred = "bytes_transferred"
+	detailVerified         = "verified"
+	detailFailed           = "failed"
+)
+
+const (
+	transferOperationCopy  = "CopyFile"
+	transferOperationFetch = "FetchFile"
+)
+
 // SecurityEvent represents a structured security log event compliant with NIST SP 800-92.
 type SecurityEvent struct {
 	// NIST Required Fields
@@ -93,6 +108,36 @@ func NewSecurityLogger(logger *slog.Logger, user, target string) *SecurityLogger
 	}
 }
 
+// Pass only bounded metadata. In particular, structured details are opaque to
+// the outer slog redaction handler and may contain remote output or scripts.
+func eventDetails(details map[string]any) map[string]any {
+	safe := make(map[string]any)
+	for key, v := range details {
+		switch key {
+		case detailPoolID, "pipeline_id":
+			if raw, ok := v.(string); ok {
+				if id, err := parseID(raw); err == nil {
+					safe[key] = id.String()
+				}
+			}
+		case detailOperation:
+			if name, ok := v.(string); ok && (name == transferOperationCopy || name == transferOperationFetch) {
+				safe[key] = name
+			}
+		case detailTransport:
+			if name, ok := v.(string); ok && (name == TransportNameWSMan || name == TransportNameHvSocket) {
+				safe[key] = name
+			}
+		case "max_runspaces", "attempt", "bytes", detailBytesTransferred, detailVerified, detailFailed:
+			switch v.(type) {
+			case int, int64, uint64, bool:
+				safe[key] = v
+			}
+		}
+	}
+	return safe
+}
+
 // LogEvent constructs and logs a security event.
 func (l *SecurityLogger) LogEvent(eventType, subtype, severity, outcome string, details map[string]any) {
 	if l.logger == nil {
@@ -110,12 +155,7 @@ func (l *SecurityLogger) LogEvent(eventType, subtype, severity, outcome string, 
 		CorrelationID: l.correlationID,
 		Action:        subtype, // Default action to subtype if not clearer
 		Outcome:       outcome,
-		Details:       details,
-	}
-
-	// Marshaling checks
-	if details == nil {
-		event.Details = make(map[string]any)
+		Details:       eventDetails(details),
 	}
 
 	switch severity {
@@ -145,6 +185,14 @@ func (l *SecurityLogger) LogCommand(subtype, outcome, severity string, details m
 	l.LogEvent(EventCommand, subtype, severity, outcome, details)
 }
 
+func (l *SecurityLogger) logCommandResult(result *Result, err error) {
+	if err != nil || result == nil || result.HadErrors {
+		l.LogCommand(SubtypeCommandFailed, OutcomeFailure, SeverityError, nil)
+		return
+	}
+	l.LogCommand(SubtypeCommandComplete, OutcomeSuccess, SeverityInfo, nil)
+}
+
 // LogAuthentication logs authentication events.
 func (l *SecurityLogger) LogAuthentication(subtype, outcome, severity string, details map[string]any) {
 	l.LogEvent(EventAuthentication, subtype, severity, outcome, details)
@@ -159,4 +207,26 @@ func (l *SecurityLogger) LogReconnection(subtype, outcome, severity string, deta
 func (e *SecurityEvent) String() string {
 	b, _ := json.Marshal(e)
 	return string(b)
+}
+
+// startTransferAudit keeps the attempt and terminal outcome on the same
+// session logger. Paths, remote records and error text stay out of the log.
+func (c *Client) startTransferAudit(operation string) func(FileTransferResult, error) {
+	c.mu.Lock()
+	logger := c.securityLogger
+	c.mu.Unlock()
+	if logger == nil {
+		return func(FileTransferResult, error) {}
+	}
+	const event = "file_transfer"
+	logger.LogEvent(event, "FILE_TRANSFER_START", SeverityInfo, OutcomeAttempt, map[string]any{detailOperation: operation})
+	return func(result FileTransferResult, err error) {
+		if err != nil {
+			logger.LogEvent(event, "FILE_TRANSFER_FAILED", SeverityError, OutcomeFailure, map[string]any{detailOperation: operation})
+			return
+		}
+		logger.LogEvent(event, "FILE_TRANSFER_COMPLETE", SeverityInfo, OutcomeSuccess, map[string]any{
+			detailOperation: operation, detailBytesTransferred: result.BytesTransferred, detailVerified: result.Verified,
+		})
+	}
 }

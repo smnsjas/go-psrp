@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+const testEnvelopeEndpoint = "https://server:5986/wsman"
+
 // TestEnvelopeBuilder_BasicStructure verifies the envelope produces valid SOAP XML.
 func TestEnvelopeBuilder_BasicStructure(t *testing.T) {
 	env := NewEnvelope()
@@ -75,7 +77,7 @@ func TestEnvelopeBuilder_WithAction(t *testing.T) {
 
 // TestEnvelopeBuilder_WithTo verifies setting the To header.
 func TestEnvelopeBuilder_WithTo(t *testing.T) {
-	endpoint := "https://server:5986/wsman"
+	endpoint := testEnvelopeEndpoint
 	env := NewEnvelope().WithTo(endpoint)
 
 	xmlBytes, err := xml.MarshalIndent(env, "", "  ")
@@ -141,7 +143,7 @@ func TestEnvelopeBuilder_WithReplyTo(t *testing.T) {
 
 // TestEnvelopeBuilder_Chaining verifies method chaining works correctly.
 func TestEnvelopeBuilder_Chaining(t *testing.T) {
-	endpoint := "https://server:5986/wsman"
+	endpoint := testEnvelopeEndpoint
 	messageID := "uuid:chained-test-id"
 
 	env := NewEnvelope().

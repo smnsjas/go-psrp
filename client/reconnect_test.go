@@ -1,6 +1,7 @@
 package client
 
 import (
+	"io"
 	"testing"
 	"time"
 )
@@ -72,7 +73,7 @@ func TestIsTransientError(t *testing.T) {
 		{"connection refused", true},
 		{"i/o timeout", true},
 		{"timeout waiting for response", true},
-		{"EOF", true},
+		{io.EOF.Error(), true},
 		{"network is unreachable", true},
 		{"no route to host", true},
 		{"authentication failed", false},
@@ -95,6 +96,7 @@ func TestIsTransientError(t *testing.T) {
 }
 
 func TestContainsIgnoreCase(t *testing.T) {
+	const sample = "test"
 	tests := []struct {
 		s, substr string
 		want      bool
@@ -104,8 +106,8 @@ func TestContainsIgnoreCase(t *testing.T) {
 		{"hello world", "WORLD", true},
 		{"hello", "world", false},
 		{"short", "very long substring", false},
-		{"", "test", false},
-		{"test", "", true},
+		{"", sample, false},
+		{sample, "", true},
 	}
 
 	for _, tc := range tests {

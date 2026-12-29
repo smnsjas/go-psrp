@@ -1,0 +1,422 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/powershell"
+	"github.com/smnsjas/go-psrpcore/runspace"
+)
+
+type connectionRequest struct {
+	restore   bool
+	poolID    uuid.UUID
+	shell     string
+	manager   *reconnectManager
+	messageID uint64
+	jobs      map[string]*asyncJob
+}
+
+func (c *Client) connectInternal(ctx context.Context) error {
+	return c.establish(ctx, connectionRequest{})
+}
+
+// Reconnect negotiates a fresh local pool with an existing shell.
+func (c *Client) Reconnect(ctx context.Context, shellID string) error {
+	return c.reconnect(ctx, shellID, nil)
+}
+
+func (c *Client) reconnect(ctx context.Context, shellID string, manager *reconnectManager) error {
+	if !c.IsHvSocket() {
+		if _, err := parseID(shellID); err != nil {
+			return errors.New("invalid shell ID")
+		}
+	}
+	return c.establish(ctx, connectionRequest{manager: manager, restore: true, shell: shellID})
+}
+
+func (c *Client) newBackend(id uuid.UUID) (powershell.RunspaceBackend, error) {
+	if c.backendFactory != nil {
+		return c.backendFactory()
+	}
+	if c.IsHvSocket() {
+		vm, err := parseID(c.config.VMID)
+		if err != nil {
+			return nil, err
+		}
+		return powershell.NewHvSocketBackend(vm, c.config.Domain, c.config.Username, c.config.Password, c.config.ConfigurationName, id), nil
+	}
+	if c.wsman == nil {
+		return nil, errors.New("missing WSMan client")
+	}
+	b := powershell.NewWSManBackend(c.wsman, powershell.NewWSManTransport(c.wsman, nil, ""))
+	b.SetResourceURI(c.buildResourceURI())
+	b.SetIdleTimeout(c.config.IdleTimeout)
+	return b, nil
+}
+
+func (c *Client) openPool(ctx context.Context, b powershell.RunspaceBackend, r connectionRequest, logger *slog.Logger) (*runspace.Pool, error) {
+	if err := b.Connect(ctx); err != nil {
+		return nil, fmt.Errorf("connect backend: %w", err)
+	}
+	pool := runspace.New(b.Transport(), r.poolID)
+	if logger != nil {
+		if err := pool.SetSlogLogger(logger); err != nil {
+			return nil, err
+		}
+	}
+	if err := pool.SetMaxRunspaces(max(1, c.config.MaxRunspaces)); err != nil {
+		return nil, err
+	}
+	if limit := c.config.MaxMessageBytes; limit > 0 {
+		if err := pool.SetMaxReassembledBytes(limit); err != nil {
+			return nil, err
+		}
+	}
+	pool.SetMessageID(r.messageID)
+	var err error
+	if r.restore && !c.IsHvSocket() {
+		err = b.Reattach(ctx, pool, r.shell)
+	} else {
+		err = b.Init(ctx, pool)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("negotiate pool: %w", err)
+	}
+	if pool.State() != runspace.StateOpened {
+		return nil, errors.New("handshake did not open pool")
+	}
+	return pool, nil
+}
+
+// prepareConnectionLocked returns false for an already healthy connection.
+// For a restored state the caller has already supplied a validated pool ID.
+func (c *Client) prepareConnectionLocked(r *connectionRequest) (bool, error) {
+	if c.closed {
+		return false, errors.New("client is closed")
+	}
+	if r.manager != nil && r.manager != c.reconnectMgr {
+		return false, context.Canceled
+	}
+	if c.connectionHealthyLocked() {
+		if r.restore {
+			return false, errors.New("session already connected")
+		}
+		return false, nil
+	}
+	resumeLocal := r.restore && r.jobs == nil
+	if resumeLocal && !c.IsHvSocket() && c.poolID == uuid.Nil {
+		return false, errors.New("reconnect requires the original pool ID")
+	}
+	if r.poolID == uuid.Nil {
+		if resumeLocal || c.psrpPool == nil {
+			r.poolID = c.poolID
+		}
+		if r.poolID == uuid.Nil {
+			r.poolID = uuid.New()
+		}
+	}
+	return true, nil
+}
+
+func (c *Client) connectionHealthyLocked() bool {
+	return c.connected && !c.needsRepair && (c.psrpPool == nil || c.psrpPool.State() == runspace.StateOpened)
+}
+
+// establish stages the handshake without holding mu. Close may cancel setup
+// before waiting for lifecycle, and no half-initialized pool becomes visible.
+func (c *Client) establish(ctx context.Context, r connectionRequest) (err error) {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	c.mu.Lock()
+	proceed, err := c.prepareConnectionLocked(&r)
+	if !proceed {
+		c.mu.Unlock()
+		return err
+	}
+	if c.endSession != nil {
+		c.endSession()
+	}
+	previous := c.backend
+	c.connected = false
+	c.ensureLogger()
+	logger := c.slogLogger
+	target := c.endpoint
+	if c.IsHvSocket() {
+		target = "hvsocket://" + c.config.VMID
+	}
+	security := NewSecurityLogger(logger, c.config.Username, target)
+	timeout := c.config.RunspaceOpenTimeout
+	if timeout <= 0 {
+		timeout = time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	c.setupCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.setupCancel = nil
+		c.mu.Unlock()
+		if err != nil {
+			security.LogConnection(SubtypeConnFailed, OutcomeFailure, SeverityError, nil)
+		}
+	}()
+	c.drainSession(ctx, previous, &r)
+	security.LogConnection("attempt", OutcomeAttempt, SeverityInfo, nil)
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.openAndPublishSession(ctx, r, logger, security); err != nil {
+		return err
+	}
+	security.LogConnection(SubtypeConnEstablished, OutcomeSuccess, SeverityInfo, map[string]any{
+		detailPoolID: r.poolID.String(), detailTransport: c.config.Transport.String(),
+	})
+	security.LogSession(SubtypeSessionOpened, OutcomeSuccess, SeverityInfo, nil)
+	return nil
+}
+
+func (c *Client) openAndPublishSession(ctx context.Context, r connectionRequest, logger *slog.Logger, security *SecurityLogger) error {
+	b, err := c.newBackend(r.poolID)
+	if err != nil {
+		return err
+	}
+	if r.restore && c.wsman != nil {
+		// A full Connect represents a new WSMan client. SessionId from the old
+		// client belongs to the lighter Reconnect exchange, which we do not use.
+		c.wsman.SetSessionID("uuid:" + strings.ToUpper(uuid.NewString()))
+	}
+	pool, err := c.openPool(ctx, b, r, logger)
+	if err == nil {
+		err = c.publishSession(ctx, r, b, pool, security)
+	}
+	// A failed reattachment never owns the remote shell.
+	if err != nil && (!r.restore || c.IsHvSocket()) {
+		clean, stop := cleanupContext(ctx)
+		defer stop()
+		if e := b.Close(clean); e != nil && !errors.Is(e, powershell.ErrPoolNotOpened) {
+			err = errors.Join(err, e)
+		}
+	}
+	return err
+}
+
+func (c *Client) drainSession(ctx context.Context, previous powershell.RunspaceBackend, r *connectionRequest) {
+	c.stopKeepaliveAndWait()
+	// No new operations can start while connected is false. Finish old reads
+	// before taking the recovery snapshot or changing the WSMan session ID.
+	c.operations.Wait()
+	if r.restore && r.jobs == nil {
+		c.mu.Lock()
+		if c.psrpPool != nil {
+			r.messageID = c.psrpPool.CurrentMessageID()
+		}
+		r.jobs = make(map[string]*asyncJob, len(c.jobs))
+		for id, job := range c.jobs {
+			r.jobs[id] = &asyncJob{commandID: job.commandID, outputID: job.outputID}
+		}
+		c.mu.Unlock()
+	}
+	if previous != nil && c.IsHvSocket() {
+		clean, stop := cleanupContext(ctx)
+		_ = previous.Close(clean)
+		stop()
+	}
+}
+
+func (c *Client) publishSession(ctx context.Context, r connectionRequest, b powershell.RunspaceBackend, pool *runspace.Pool, security *SecurityLogger) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.closed {
+		return errors.New("closed during connection")
+	}
+	c.backend, c.psrpPool, c.poolID, c.securityLogger = b, pool, r.poolID, security
+	c.session, c.endSession = context.WithCancel(context.Background())
+	c.jobs = r.jobs
+	c.connected = true
+	c.needsRepair = false
+	if c.semaphore == nil {
+		c.semaphore = newPoolSemaphore(max(1, c.config.MaxRunspaces), c.config.MaxQueueSize, c.config.Timeout)
+	}
+	if b.SupportsPSRPKeepalive() {
+		pool.InitializeAvailabilityIfNeeded()
+		pool.StartDispatchLoop()
+		c.startKeepaliveLocked()
+	}
+	if c.config.Reconnect.Enabled && c.reconnectMgr == nil {
+		c.reconnectMgr = newReconnectManager(c, c.config.Reconnect)
+		c.reconnectMgr.start()
+	}
+	return nil
+}
+
+// WSMan-only operations share the client's lifetime without opening a pool.
+func (c *Client) beginWSManOperation(ctx context.Context) (context.Context, func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.wsman == nil {
+		return nil, nil, ErrNotConnected
+	}
+	op, finish := c.trackWSManLocked(ctx)
+	return op, finish, nil
+}
+
+func (c *Client) trackWSManLocked(ctx context.Context) (context.Context, func()) {
+	if c.wsmanLifetime == nil {
+		c.wsmanLifetime, c.wsmanCancel = context.WithCancel(context.Background())
+	}
+	c.wsmanOperations.Add(1)
+	op, cancel := withSession(ctx, c.wsmanLifetime)
+	return op, func() {
+		cancel()
+		c.wsmanOperations.Done()
+	}
+}
+
+// Disconnect preserves the remote WSMan session and detached job metadata.
+func (c *Client) Disconnect(ctx context.Context) error {
+	c.lifecycle.Lock()
+	c.mu.Lock()
+	if c.closed || !c.connected || c.backend == nil || c.psrpPool == nil {
+		c.mu.Unlock()
+		c.lifecycle.Unlock()
+		return ErrNotConnected
+	}
+	backend, pool := c.backend, c.psrpPool
+	c.connected = false
+	c.mu.Unlock()
+	var err error
+	if wb, ok := backend.(*powershell.WSManBackend); ok {
+		err = wb.Disconnect(ctx)
+	} else {
+		err = pool.Disconnect()
+	}
+	c.mu.Lock()
+	if err != nil {
+		c.connected = !c.closed
+		c.mu.Unlock()
+		c.lifecycle.Unlock()
+		return err
+	}
+	if c.endSession != nil {
+		c.endSession()
+	}
+	rm := c.reconnectMgr
+	c.reconnectMgr = nil
+	c.mu.Unlock()
+	c.stopKeepaliveAndWait()
+	c.lifecycle.Unlock()
+	if rm != nil {
+		rm.stop()
+	}
+	return nil
+}
+
+// Close releases the pool, backend and authentication resources.
+func (c *Client) Close(ctx context.Context) error {
+	return c.CloseWithStrategy(ctx, CloseStrategyGraceful)
+}
+
+// CloseWithStrategy always stops local operations, including blocked commands.
+func (c *Client) CloseWithStrategy(ctx context.Context, strategy CloseStrategy) error {
+	c.mu.Lock()
+	if c.closed {
+		done := c.closeDone
+		c.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		c.mu.Lock()
+		err := c.closeErr
+		c.mu.Unlock()
+		return err
+	}
+	c.closeDone = make(chan struct{})
+	c.closed = true
+	if strategy == CloseStrategyForce && c.transport != nil {
+		// Cleanup callbacks may use an independent timeout. Shut the request
+		// gate before cancellation, then release auth after all users exit.
+		c.transport.StopRequests()
+	}
+	if c.wsmanCancel != nil {
+		c.wsmanCancel()
+	}
+	if c.setupCancel != nil {
+		c.setupCancel()
+	}
+	endSession := c.endSession
+	// Close the socket before canceling local pipelines so abort callbacks
+	// cannot write a stop packet during a forced shutdown.
+	forceSocket := strategy == CloseStrategyForce && c.IsHvSocket() && c.backend != nil
+	backend := c.backend
+	rm := c.reconnectMgr
+	c.reconnectMgr = nil
+	c.mu.Unlock()
+	var err error
+	if forceSocket {
+		err = backend.Close(ctx)
+	}
+	if endSession != nil {
+		endSession()
+	}
+	if rm != nil {
+		rm.stop()
+	}
+	err = c.closeResources(ctx, strategy, err)
+	c.mu.Lock()
+	c.closeErr = err
+	close(c.closeDone)
+	c.mu.Unlock()
+	return err
+}
+
+func (c *Client) closeResources(ctx context.Context, strategy CloseStrategy, err error) error {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	c.stopKeepaliveAndWait()
+	c.mu.Lock()
+	pool, b, active, security := c.psrpPool, c.backend, c.connected, c.securityLogger
+	c.connected = false
+	c.mu.Unlock()
+	c.operations.Wait()
+	c.wsmanOperations.Wait()
+	ctx, cancel := cleanupContext(ctx)
+	defer cancel()
+	if pool != nil {
+		for _, id := range pool.GetActivePipelineIDs() {
+			if pl, ok := pool.Pipeline(id); ok {
+				pl.Cancel()
+			}
+		}
+		if active && strategy != CloseStrategyForce && pool.State() == runspace.StateOpened {
+			err = pool.Close(ctx)
+		}
+	}
+	if b != nil && strategy != CloseStrategyForce && (c.IsHvSocket() || active) {
+		err = errors.Join(err, b.Close(ctx))
+	}
+	if c.wsman != nil {
+		err = errors.Join(err, c.wsman.Close())
+	}
+	if security != nil {
+		if err == nil {
+			security.LogConnection(SubtypeConnClosed, OutcomeSuccess, SeverityInfo, nil)
+		} else {
+			security.LogConnection(SubtypeConnClosed, OutcomeFailure, SeverityError, nil)
+		}
+	}
+	return err
+}

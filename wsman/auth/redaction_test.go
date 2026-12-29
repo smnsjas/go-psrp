@@ -23,7 +23,7 @@ func TestCredentials_LogRedaction(t *testing.T) {
 	secretPass := "SecretCredPass123!"
 
 	creds := Credentials{
-		Username: "admin",
+		Username: testAdminUsername,
 		Password: secretPass,
 		Domain:   "local",
 	}
@@ -33,7 +33,7 @@ func TestCredentials_LogRedaction(t *testing.T) {
 
 	logOutput := buf.String()
 
-	if !strings.Contains(logOutput, "admin") {
+	if !strings.Contains(logOutput, testAdminUsername) {
 		t.Errorf("Log output should contain username 'admin', got: %s", logOutput)
 	}
 

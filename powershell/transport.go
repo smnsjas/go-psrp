@@ -11,14 +11,10 @@ import (
 	"github.com/smnsjas/go-psrp/wsman"
 )
 
-// WSManTransport implements io.ReadWriter over WSMan Send/Receive operations.
-// This is the bridge between go-psrpcore (which expects io.ReadWriter) and
-// our WSMan client (which provides HTTP-based Send/Receive).
-// WSManTransport implements io.ReadWriter over WSMan Send/Receive operations.
-// This is the bridge between go-psrpcore (which expects io.ReadWriter) and
-// our WSMan client (which provides HTTP-based Send/Receive).
+// WSManTransport bridges a WSMan command to go-psrpcore's io.ReadWriter.
 type WSManTransport struct {
 	mu      sync.Mutex
+	readMu  sync.Mutex
 	writeMu sync.Mutex // Serializes writes to ensure fragment order
 
 	client    PoolClient
@@ -55,26 +51,35 @@ func (t *WSManTransport) SetContext(ctx context.Context) {
 	t.ctx = ctx
 }
 
-// Write sends data to the command's stdin via WSMan Send.
-// The data is base64-encoded as required by WSMan Stream elements.
+func (t *WSManTransport) snapshot() (PoolClient, *wsman.EndpointReference, string, context.Context) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.client, t.epr, t.commandID, t.ctx
+}
+
+// CommandID is the opaque server identifier for this command.
+func (t *WSManTransport) CommandID() string {
+	_, _, id, _ := t.snapshot()
+	return id
+}
+
 func (t *WSManTransport) Write(p []byte) (int, error) {
-	// Serialize writes to ensure fragments arrive at the server in order.
-	// PSRP relies on a strict sequence number; out-of-order delivery
-	// causes protocol violations.
+	_, _, _, ctx := t.snapshot()
+	return t.WriteContext(ctx, p)
+}
+
+// WriteContext sends a session-level message with the caller's deadline.
+func (t *WSManTransport) WriteContext(ctx context.Context, p []byte) (int, error) {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	ctx := t.ctx
-	t.mu.Unlock()
-
-	if t.client == nil {
+	client, epr, id, _ := t.snapshot()
+	if client == nil {
 		return 0, fmt.Errorf("transport not configured")
 	}
-
-	// Send PSRP data to stdin stream
-	err := t.client.Send(ctx, t.epr, t.commandID, "stdin", p)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := client.Send(ctx, epr, id, "stdin", p); err != nil {
 		return 0, fmt.Errorf("wsman send: %w", err)
 	}
 	return len(p), nil
@@ -82,17 +87,22 @@ func (t *WSManTransport) Write(p []byte) (int, error) {
 
 // Read receives data from the command's stdout via WSMan Receive.
 // Returns io.EOF when the command completes.
-// This method blocks until data is available or the context is cancelled.
+// This method blocks until data is available or the context is canceled.
 func (t *WSManTransport) Read(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	_, _, _, ctx := t.snapshot()
+	return t.ReadContext(ctx, p)
+}
 
-	if t.client == nil {
+// ReadContext serializes the read buffer independently of writes and setup.
+func (t *WSManTransport) ReadContext(ctx context.Context, p []byte) (int, error) {
+	t.readMu.Lock()
+	defer t.readMu.Unlock()
+	client, epr, id, _ := t.snapshot()
+	if client == nil {
 		return 0, fmt.Errorf("transport not configured")
 	}
-
 	// Check context first
-	if err := t.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
@@ -110,14 +120,16 @@ func (t *WSManTransport) Read(p []byte) (int, error) {
 	// WSMan Receive is a long-poll but may return empty on timeout
 	for {
 		// Check context before each poll
-		if err := t.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 
 		// Receive output for this command.
 		// Note: For concurrent pipelines, the transport must be configured per-pipeline.
-		result, err := t.client.Receive(t.ctx, t.epr, t.commandID)
+		result, err := client.Receive(ctx, epr, id)
 		if err != nil {
+			// A corrupt stream can leave a gap anywhere in the byte sequence.
+			// Discard the response as a unit instead of splicing fragments.
 			return 0, fmt.Errorf("wsman receive: %w", err)
 		}
 
@@ -127,7 +139,7 @@ func (t *WSManTransport) Read(p []byte) (int, error) {
 		}
 
 		// Mark done if command completed
-		if result.Done {
+		if result.Done || result.CommandState == wsman.NsShell+"/CommandState/Done" {
 			t.done = true
 		}
 
@@ -149,11 +161,11 @@ func (t *WSManTransport) Read(p []byte) (int, error) {
 
 // Close signals the command to terminate.
 func (t *WSManTransport) Close() error {
-	t.mu.Lock()
-	ctx := t.ctx
-	t.mu.Unlock()
-
-	return t.client.Signal(ctx, t.epr, t.commandID, SignalTerminate)
+	client, epr, id, ctx := t.snapshot()
+	if client == nil || id == "" {
+		return nil
+	}
+	return client.Signal(ctx, epr, id, SignalTerminate)
 }
 
 // Configure sets the WSMan client and IDs for the transport.
@@ -169,8 +181,8 @@ func (t *WSManTransport) Configure(client PoolClient, epr *wsman.EndpointReferen
 // CloseIdleConnections closes any idle connections in the underlying WSMan client.
 // This forces a fresh NTLM handshake for subsequent requests.
 func (t *WSManTransport) CloseIdleConnections() {
-	if t.client != nil {
-		t.client.CloseIdleConnections()
+	if client, _, _, _ := t.snapshot(); client != nil {
+		client.CloseIdleConnections()
 	}
 }
 
@@ -194,70 +206,55 @@ func (t *WSManTransport) SendCommand(_ uuid.UUID) error {
 	return nil
 }
 
-// SendPipelineData sends PSRP fragment data to a specific pipeline's stdin.
-// It looks up the WSMan commandID for the given pipeline UUID and calls
-// wsman.Client.Send with that commandID, producing a
-// <rsp:Stream Name="stdin" CommandId="..."> element that routes the data
-// to the correct pipeline command on the server.
-func (t *WSManTransport) SendPipelineData(pipelineID uuid.UUID, data []byte) error {
-	// Serialize writes to ensure fragments arrive in order.
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	ctx := t.ctx
-	t.mu.Unlock()
-
-	if t.client == nil {
-		return fmt.Errorf("transport not configured")
-	}
-
-	val, ok := t.pipelineIDs.Load(pipelineID)
-	if !ok {
-		return fmt.Errorf("unknown pipeline %s: not registered", pipelineID)
-	}
-	cmdID, ok2 := val.(string)
-	if !ok2 {
-		return fmt.Errorf("pipeline %s: command ID has unexpected type %T", pipelineID, val)
-	}
-
-	if err := t.client.Send(ctx, t.epr, cmdID, "stdin", data); err != nil {
-		return fmt.Errorf("wsman send pipeline data: %w", err)
-	}
-	return nil
+func (t *WSManTransport) SendPipelineData(id uuid.UUID, data []byte) error {
+	_, _, _, ctx := t.snapshot()
+	return t.SendPipelineDataContext(ctx, id, data)
 }
 
-// SendPipelineDataBatch sends multiple PSRP fragments to a specific pipeline's
-// stdin in a single HTTP round trip. Each fragment becomes a separate
-// <rsp:Stream> element within one <rsp:Send> SOAP body.
-func (t *WSManTransport) SendPipelineDataBatch(pipelineID uuid.UUID, dataSlices [][]byte) error {
-	if len(dataSlices) == 0 {
+func (t *WSManTransport) SendPipelineDataBatch(id uuid.UUID, data [][]byte) error {
+	_, _, _, ctx := t.snapshot()
+	return t.SendPipelineDataBatchContext(ctx, id, data)
+}
+
+// SendPipelineDataContext implements the core multiplexed transport.
+func (t *WSManTransport) SendPipelineDataContext(ctx context.Context, id uuid.UUID, data []byte) error {
+	return t.send(ctx, id, [][]byte{data}, false)
+}
+
+// SendPipelineDataBatchContext preserves fragment order within the batch.
+func (t *WSManTransport) SendPipelineDataBatchContext(ctx context.Context, id uuid.UUID, data [][]byte) error {
+	if len(data) == 0 {
 		return nil
 	}
+	return t.send(ctx, id, data, true)
+}
 
-	// Serialize writes to ensure fragments arrive in order.
+func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, data [][]byte, batch bool) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-
-	t.mu.Lock()
-	ctx := t.ctx
-	t.mu.Unlock()
-
-	if t.client == nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	client, epr, _, _ := t.snapshot()
+	if client == nil {
 		return fmt.Errorf("transport not configured")
 	}
-
-	val, ok := t.pipelineIDs.Load(pipelineID)
+	v, ok := t.pipelineIDs.Load(id)
 	if !ok {
-		return fmt.Errorf("unknown pipeline %s: not registered", pipelineID)
+		return fmt.Errorf("unknown pipeline %s: not registered", id)
 	}
-	cmdID, ok2 := val.(string)
-	if !ok2 {
-		return fmt.Errorf("pipeline %s: command ID has unexpected type %T", pipelineID, val)
+	cmd, ok := v.(string)
+	if !ok || cmd == "" {
+		return fmt.Errorf("invalid command ID for pipeline %s", id)
 	}
-
-	if err := t.client.SendMulti(ctx, t.epr, cmdID, "stdin", dataSlices); err != nil {
-		return fmt.Errorf("wsman send pipeline data batch: %w", err)
+	var err error
+	if batch {
+		err = client.SendMulti(ctx, epr, cmd, "stdin", data)
+	} else {
+		err = client.Send(ctx, epr, cmd, "stdin", data[0])
+	}
+	if err != nil {
+		return fmt.Errorf("wsman send pipeline data: %w", err)
 	}
 	return nil
 }

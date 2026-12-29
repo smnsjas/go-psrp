@@ -9,31 +9,40 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
+	"math"
 	"strings"
 	"syscall"
 	"unsafe"
 
 	"github.com/alexbrainman/sspi"
+	"golang.org/x/sys/windows"
 )
 
-const secEInvalidToken = 0x80090308
+const sspiRequiredFlags = sspi.ISC_REQ_CONNECTION |
+	sspi.ISC_REQ_MUTUAL_AUTH |
+	sspi.ISC_REQ_INTEGRITY |
+	sspi.ISC_REQ_CONFIDENTIALITY |
+	sspi.ISC_REQ_REPLAY_DETECT |
+	sspi.ISC_REQ_SEQUENCE_DETECT
 
 // SSPIConfig holds configuration for the SSPI provider.
 type SSPIConfig struct {
 	UseDefaultCreds bool
-	Username        string
-	Password        string
-	Domain          string
+	// Negotiate opts into Microsoft Negotiate over verified HTTPS.
+	Negotiate bool
+	Username  string
+	Password  string
+	Domain    string
 }
 
 // SSPIProvider implements the SecurityProvider interface using Windows SSPI.
-// It uses the Negotiate security package (SPNEGO) with Channel Binding Token support.
+// It uses Kerberos by default and supports TLS channel binding.
 type SSPIProvider struct {
 	username        string
 	password        string
 	domain          string
 	targetSPN       string
+	packageName     string
 	complete        bool
 	channelBindings []byte // Store CBT for reuse in Update calls
 
@@ -46,20 +55,28 @@ type SSPIProvider struct {
 
 // NewSSPIProvider creates a new SSPI-based provider.
 func NewSSPIProvider(config SSPIConfig, targetSPN string) (*SSPIProvider, error) {
-	// Query package info for max token size
-	pkgInfo, err := sspi.QueryPackageInfo(sspi.NEGOSSP_NAME)
+	packageName := sspi.MICROSOFT_KERBEROS_NAME
+	if config.Negotiate {
+		packageName = sspi.NEGOSSP_NAME
+	}
+	pkgInfo, err := sspi.QueryPackageInfo(packageName)
 	if err != nil {
-		return nil, fmt.Errorf("query negotiate package: %w", err)
+		return nil, fmt.Errorf("query SSPI %s package: %w", packageName, err)
 	}
 
 	return &SSPIProvider{
-		username:  config.Username,
-		password:  config.Password,
-		domain:    config.Domain,
-		targetSPN: targetSPN,
-		maxToken:  pkgInfo.MaxToken,
+		username:    config.Username,
+		password:    config.Password,
+		domain:      config.Domain,
+		targetSPN:   targetSPN,
+		packageName: packageName,
+		maxToken:    pkgInfo.MaxToken,
 	}, nil
 }
+
+func (p *SSPIProvider) authScheme() string { return p.packageName }
+
+func (p *SSPIProvider) requiresVerifiedTLS() bool { return p.packageName == sspi.NEGOSSP_NAME }
 
 // Complete returns true if the authentication exchange is complete.
 func (p *SSPIProvider) Complete() bool {
@@ -89,7 +106,7 @@ func (p *SSPIProvider) Wrap(data []byte) ([]byte, error) {
 
 	ret := sspi.EncryptMessage(p.ctx.Handle, 0, sspi.NewSecBufferDesc(buffers[:]), 0)
 	if ret != sspi.SEC_E_OK {
-		return nil, fmt.Errorf("sspi EncryptMessage: 0x%x", uint32(ret))
+		return nil, sspiCallError("EncryptMessage", ret)
 	}
 
 	token := buffers[0].Bytes()
@@ -97,7 +114,7 @@ func (p *SSPIProvider) Wrap(data []byte) ([]byte, error) {
 	padding := buffers[2].Bytes()
 
 	signatureLen := len(token)
-	if signatureLen > int(^uint32(0)) {
+	if uint64(signatureLen) > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("signature length overflow: %d", signatureLen)
 	}
 
@@ -142,151 +159,104 @@ func (p *SSPIProvider) Unwrap(data []byte) ([]byte, error) {
 	var qop uint32
 	ret := sspi.DecryptMessage(p.ctx.Handle, sspi.NewSecBufferDesc(buffers[:]), 0, &qop)
 	if ret != sspi.SEC_E_OK {
-		return nil, fmt.Errorf("sspi DecryptMessage: 0x%x", uint32(ret))
+		return nil, sspiCallError("DecryptMessage", ret)
 	}
 
+	if qop != 0 {
+		return nil, fmt.Errorf("unexpected SSPI message protection QOP 0x%x", qop)
+	}
 	return buffers[1].Bytes(), nil
 }
 
 // ProcessResponse processes the final mutual authentication token (AP-REP) from the server.
 func (p *SSPIProvider) ProcessResponse(ctx context.Context, authHeader string) error {
-	if p.complete {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	// Parse header: "Negotiate <base64token>"
-	parts := strings.SplitN(authHeader, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Negotiate") {
-		return nil // Not a Negotiate token or malformed
+	if p.ctx == nil || p.complete {
+		return errors.New("no pending SSPI exchange")
 	}
-
-	serverToken, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
+	scheme, encoded, _ := strings.Cut(authHeader, " ")
+	if !strings.EqualFold(scheme, p.authScheme()) || encoded == "" {
+		return errors.New("missing SSPI mutual authentication token")
+	}
+	serverToken, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
-		return fmt.Errorf("decode token: %w", err)
+		return fmt.Errorf("decode SSPI token: %w", err)
 	}
-
-	if len(serverToken) == 0 {
-		return nil
-	}
-
-	slog.Debug("SSPI ProcessResponse: Processing final token", "len", len(serverToken))
-
-	// Update context with the final token
-	_, authCompleted, err := p.updateContextWithChannelBindings(serverToken)
+	out, complete, err := p.updateContextWithChannelBindings(serverToken)
 	if err != nil {
-		return fmt.Errorf("process response sspi update: %w", err)
+		return fmt.Errorf("process SSPI mutual authentication token: %w", err)
 	}
-
-	// Update completion state
-	if authCompleted {
-		p.complete = true
-		slog.Debug("SSPI ProcessResponse: Authentication complete")
+	if !complete || len(out) != 0 {
+		return errors.New("SSPI exchange requires another leg")
 	}
-
+	p.complete = true
 	return nil
 }
 
 // Step performs a step in the SSPI handshake.
 func (p *SSPIProvider) Step(ctx context.Context, serverToken []byte) ([]byte, bool, error) {
-	if p.complete {
-		return nil, true, nil
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-
-	slog.Debug("SSPI Step called", "serverTokenLen", len(serverToken))
-
-	// First call: Acquire credentials and create context
+	verified, _ := ctx.Value(verifiedTLSContextKey).(bool)
+	cbtHash, _ := ctx.Value(ContextKeyChannelBindings).([]byte)
+	if p.requiresVerifiedTLS() && (!verified || len(cbtHash) == 0) {
+		return nil, false, errors.New("SSPI Negotiate requires HTTPS with verified TLS channel binding")
+	}
+	if p.complete {
+		return nil, false, errors.New("SSPI exchange is already complete")
+	}
 	if p.cred == nil {
-		if err := p.initializeCredentials(); err != nil {
-			return nil, false, err
-		}
-
-		// Convert target name to UTF-16
 		tname, err := syscall.UTF16PtrFromString(p.targetSPN)
 		if err != nil {
 			return nil, false, fmt.Errorf("convert SPN to UTF-16: %w", err)
 		}
 		p.targetName = tname
-
-		// Store CBT from context for reuse
-		if cbtHash, ok := ctx.Value(ContextKeyChannelBindings).([]byte); ok && len(cbtHash) > 0 {
-			p.channelBindings = makeChannelBindings(cbtHash)
-			slog.Debug("SSPI Negotiate with CBT", "hashLen", len(cbtHash), "structLen", len(p.channelBindings))
-		} else {
-			slog.Debug("SSPI Negotiate without CBT")
+		if len(cbtHash) > 0 {
+			bindings, bindErr := makeChannelBindings(cbtHash)
+			if bindErr != nil {
+				return nil, false, bindErr
+			}
+			p.channelBindings = bindings
 		}
-
-		slog.Debug("SSPI configuration", "targetSPN", p.targetSPN)
-	}
-
-	// Call UpdateContextWithChannelBindings
-	outputToken, authCompleted, err := p.updateContextWithChannelBindings(serverToken)
-	if err != nil {
-		var sspiErr sspiStatusError
-		if errors.As(err, &sspiErr) && sspiErr.code == secEInvalidToken && len(serverToken) == 0 {
-			slog.Debug("SSPI invalid token on initial step, resetting context", "code", fmt.Sprintf("0x%x", sspiErr.code))
-			if p.ctx != nil {
-				_ = p.ctx.Release()
-				p.ctx = nil
-			}
-			p.complete = false
-			if initErr := p.initializeCredentials(); initErr != nil {
-				return nil, false, initErr
-			}
-			outputToken, authCompleted, err = p.updateContextWithChannelBindings(serverToken)
-			if err != nil {
-				return nil, false, err
-			}
-		} else {
+		if err := p.initializeCredentials(); err != nil {
 			return nil, false, err
 		}
 	}
-
-	p.complete = authCompleted
-	return outputToken, authCompleted, nil
+	out, complete, err := p.updateContextWithChannelBindings(serverToken)
+	p.complete = complete
+	return out, !complete, err
 }
 
 // initializeCredentials acquires SSPI credentials and creates the client context.
 func (p *SSPIProvider) initializeCredentials() error {
 	var err error
 
-	// Acquire credentials using NEGOSSP_NAME for SPNEGO
 	if p.username == "" {
 		// Use current user (SSO)
-		slog.Debug("Acquiring current user credentials (SSO)")
-		p.cred, err = sspi.AcquireCredentials("", sspi.NEGOSSP_NAME, sspi.SECPKG_CRED_OUTBOUND, nil)
+		p.cred, err = sspi.AcquireCredentials("", p.packageName, sspi.SECPKG_CRED_OUTBOUND, nil)
 	} else {
 		// Build auth identity for explicit credentials
-		slog.Debug("Acquiring user credentials", "domain", p.domain, "username", p.username)
-		identity, identityErr := buildAuthIdentity(p.domain, p.username, p.password)
+		identity, password, identityErr := buildAuthIdentity(p.domain, p.username, p.password)
 		if identityErr != nil {
 			return fmt.Errorf("build auth identity: %w", identityErr)
 		}
-		p.cred, err = sspi.AcquireCredentials("", sspi.NEGOSSP_NAME, sspi.SECPKG_CRED_OUTBOUND, identity)
+		defer clear(password)
+		// #nosec G103 -- AcquireCredentials takes the Win32 identity through a byte pointer.
+		p.cred, err = sspi.AcquireCredentials("", p.packageName, sspi.SECPKG_CRED_OUTBOUND, (*byte)(unsafe.Pointer(&identity)))
 	}
 	if err != nil {
 		return fmt.Errorf("acquire SSPI credentials: %w", err)
 	}
 
-	// Create client context with standard flags
-	flags := sspi.ISC_REQ_CONNECTION |
-		sspi.ISC_REQ_MUTUAL_AUTH |
-		sspi.ISC_REQ_DELEGATE |
-		sspi.ISC_REQ_INTEGRITY |
-		sspi.ISC_REQ_CONFIDENTIALITY |
-		sspi.ISC_REQ_REPLAY_DETECT |
-		sspi.ISC_REQ_SEQUENCE_DETECT
-
-	p.ctx = sspi.NewClientContext(p.cred, uint32(flags))
+	p.ctx = sspi.NewClientContext(p.cred, sspiRequiredFlags)
 	return nil
 }
 
-// updateContextWithChannelBindings performs SSPI context update with optional channel bindings.
-type sspiStatusError struct {
-	code uint32
-}
-
-func (e sspiStatusError) Error() string {
-	return fmt.Sprintf("SSPI InitializeSecurityContext: error 0x%x", e.code)
+func sspiCallError(op string, status syscall.Errno) error {
+	return fmt.Errorf("SSPI %s returned 0x%x: %w", op, uint64(status), status)
 }
 
 func (p *SSPIProvider) updateContextWithChannelBindings(serverToken []byte) ([]byte, bool, error) {
@@ -334,73 +304,140 @@ func (p *SSPIProvider) updateContextWithChannelBindings(serverToken []byte) ([]b
 	ret := p.ctx.Update(p.targetName, outBufs, inBufs)
 	n := int(outBuf[0].BufferSize)
 
-	slog.Debug("SSPI Update result", "returnCode", fmt.Sprintf("0x%x", uint32(ret)), "tokenLen", n)
+	if n < 0 || n > len(dst) {
+		return nil, false, errors.New("invalid SSPI output token length")
+	}
 
 	switch ret {
 	case sspi.SEC_E_OK:
-		return dst[:n], true, nil
+		return p.completedToken(dst[:n])
 	case sspi.SEC_I_CONTINUE_NEEDED:
 		return dst[:n], false, nil
 	case sspi.SEC_I_COMPLETE_NEEDED, sspi.SEC_I_COMPLETE_AND_CONTINUE:
 		completeRet := sspi.CompleteAuthToken(p.ctx.Handle, outBufs)
 		if completeRet != sspi.SEC_E_OK {
-			return nil, false, fmt.Errorf("complete auth token: SSPI error 0x%x", uint32(completeRet))
+			return nil, false, sspiCallError("CompleteAuthToken", completeRet)
 		}
 		if ret == sspi.SEC_I_COMPLETE_AND_CONTINUE {
 			return dst[:n], false, nil
 		}
-		return dst[:n], true, nil
+		return p.completedToken(dst[:n])
 	default:
-		return nil, false, sspiStatusError{code: uint32(ret)}
+		return nil, false, sspiCallError("InitializeSecurityContext", ret)
 	}
+}
+
+func (p *SSPIProvider) completedToken(token []byte) ([]byte, bool, error) {
+	if err := p.ctx.VerifyFlags(); err != nil {
+		return nil, false, fmt.Errorf("verify SSPI %s context: %w", p.packageName, err)
+	}
+	if p.ctx.EstablishedFlags&sspi.ISC_REQ_DELEGATE != 0 {
+		return nil, false, errors.New("SSPI context granted unsolicited delegation")
+	}
+	if p.requiresVerifiedTLS() {
+		if err := verifyNegotiatedKerberos(p.ctx); err != nil {
+			return nil, false, err
+		}
+	}
+	return token, true, nil
+}
+
+func verifyNegotiatedKerberos(ctx *sspi.Context) (err error) {
+	// SecPkgContext_NegotiationInfoW reports the chosen security package.
+	const secpkgAttrNegotiationInfo = 12
+	const secpkgNegotiationComplete = 0
+	const secpkgNegotiationDirect = 3
+	var info struct {
+		Package *sspi.SecPkgInfo
+		State   uint32
+	}
+	// #nosec G103 -- QueryContextAttributes writes a SecPkgContext_NegotiationInfoW through a byte pointer.
+	status := sspi.QueryContextAttributes(ctx.Handle, secpkgAttrNegotiationInfo, (*byte)(unsafe.Pointer(&info)))
+	if status != sspi.SEC_E_OK {
+		return fmt.Errorf("query SSPI negotiation info: %w", status)
+	}
+	if info.Package == nil {
+		return errors.New("SSPI did not report a negotiated authentication package")
+	}
+	defer func() {
+		// #nosec G103 -- SSPI owns the package info and requires freeing it through the original pointer.
+		freeStatus := sspi.FreeContextBuffer((*byte)(unsafe.Pointer(info.Package)))
+		if freeStatus != sspi.SEC_E_OK {
+			err = errors.Join(err, sspiCallError("FreeContextBuffer", freeStatus))
+		}
+	}()
+	if (info.State != secpkgNegotiationComplete && info.State != secpkgNegotiationDirect) ||
+		!strings.EqualFold(windows.UTF16PtrToString(info.Package.Name), sspi.MICROSOFT_KERBEROS_NAME) {
+		return errors.New("the Negotiate provider requires an established Kerberos authentication context")
+	}
+	return nil
 }
 
 // Close releases the SSPI resources.
 func (p *SSPIProvider) Close() error {
-	var errs []string
+	p.password = ""
+	return p.reset()
+}
 
+func (p *SSPIProvider) reset() error {
+	var errs []error
 	if p.ctx != nil {
-		if err := p.ctx.Release(); err != nil {
-			slog.Warn("SSPI Release Context failed", "error", err)
-			errs = append(errs, fmt.Sprintf("context release: %v", err))
+		if p.ctx.Handle != nil {
+			if err := p.ctx.Release(); err != nil {
+				errs = append(errs, fmt.Errorf("release SSPI context: %w", err))
+			}
 		}
 		p.ctx = nil
 	}
 	if p.cred != nil {
 		if err := p.cred.Release(); err != nil {
-			errs = append(errs, fmt.Sprintf("credentials release: %v", err))
+			errs = append(errs, fmt.Errorf("release SSPI credentials: %w", err))
 		}
 		p.cred = nil
 	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("SSPI close errors: %s", strings.Join(errs, "; "))
-	}
-	return nil
+	p.targetName = nil
+	p.channelBindings = nil
+	p.complete = false
+	return errors.Join(errs...)
 }
 
-// buildAuthIdentity creates a SEC_WINNT_AUTH_IDENTITY structure for explicit credentials.
-func buildAuthIdentity(domain, username, password string) (*byte, error) {
-	d, err := syscall.UTF16FromString(domain)
+// buildAuthIdentity returns the Win32 structure and the temporary password
+// encoding, which the caller clears after AcquireCredentials returns.
+func buildAuthIdentity(domain, username, password string) (sspi.SEC_WINNT_AUTH_IDENTITY, []uint16, error) {
+	var identity sspi.SEC_WINNT_AUTH_IDENTITY
+	d, domainLen, err := encodeAuthField(domain)
 	if err != nil {
-		return nil, fmt.Errorf("encode domain to UTF-16: %w", err)
+		return identity, nil, fmt.Errorf("encode domain to UTF-16: %w", err)
 	}
-	u, err := syscall.UTF16FromString(username)
+	u, userLen, err := encodeAuthField(username)
 	if err != nil {
-		return nil, fmt.Errorf("encode username to UTF-16: %w", err)
+		return identity, nil, fmt.Errorf("encode username to UTF-16: %w", err)
 	}
-	pw, err := syscall.UTF16FromString(password)
+	pw, passwordLen, err := encodeAuthField(password)
 	if err != nil {
-		return nil, fmt.Errorf("encode password to UTF-16: %w", err)
+		return identity, nil, fmt.Errorf("encode password to UTF-16: %w", err)
 	}
-	identity := &sspi.SEC_WINNT_AUTH_IDENTITY{
+	identity = sspi.SEC_WINNT_AUTH_IDENTITY{
 		User:           &u[0],
-		UserLength:     uint32(len(u) - 1),
+		UserLength:     userLen,
 		Domain:         &d[0],
-		DomainLength:   uint32(len(d) - 1),
+		DomainLength:   domainLen,
 		Password:       &pw[0],
-		PasswordLength: uint32(len(pw) - 1),
+		PasswordLength: passwordLen,
 		Flags:          sspi.SEC_WINNT_AUTH_IDENTITY_UNICODE,
 	}
-	return (*byte)(unsafe.Pointer(identity)), nil
+	return identity, pw, nil
+}
+
+func encodeAuthField(value string) ([]uint16, uint32, error) {
+	encoded, err := syscall.UTF16FromString(value)
+	if err != nil {
+		return nil, 0, err
+	}
+	size := len(encoded) - 1 // SSPI excludes the terminating NUL.
+	if size < 0 || uint64(size) > math.MaxUint32 {
+		clear(encoded)
+		return nil, 0, errors.New("SSPI identity field exceeds the UTF-16 length limit")
+	}
+	return encoded, uint32(size), nil
 }

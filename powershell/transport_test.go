@@ -23,7 +23,7 @@ func TestWSManTransport_Configure(t *testing.T) {
 		t.Error("Client not set")
 	}
 
-	newEPR := dummyPoolEPR()
+	newEPR := dummyEPR()
 	transport.Configure(mock, newEPR, "new-cmd")
 
 	if transport.epr != newEPR {
@@ -77,7 +77,7 @@ func TestWSManTransport_Write_Success(t *testing.T) {
 		},
 	}
 
-	transport := NewWSManTransport(mock, dummyPoolEPR(), "cmd-1")
+	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
 
 	data := []byte("some-data")
 	n, err := transport.Write(data)
@@ -101,7 +101,7 @@ func TestWSManTransport_Read_Success(t *testing.T) {
 		},
 	}
 
-	transport := NewWSManTransport(mock, dummyPoolEPR(), "cmd-1")
+	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
 	buf := make([]byte, 100)
 	n, err := transport.Read(buf)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestWSManTransport_Close(t *testing.T) {
 	mock := &mockTransportClient{
 		// Default mock returns nil for everything relevant (Disconnect, Delete, Signal)
 	}
-	transport := NewWSManTransport(mock, dummyPoolEPR(), "cmd-1")
+	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
 	err := transport.Close()
 	if err != nil {
 		t.Errorf("Close failed: %v", err)
@@ -128,7 +128,7 @@ func TestWSManTransport_Close(t *testing.T) {
 
 func TestWSManTransport_CloseIdleConnections(t *testing.T) {
 	mock := &mockTransportClient{}
-	transport := NewWSManTransport(mock, dummyPoolEPR(), "cmd-1")
+	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
 	// Just ensure it doesn't panic
 	transport.CloseIdleConnections()
 }
@@ -137,20 +137,20 @@ func TestPipeline_Methods(t *testing.T) {
 	mock := &mockTransportClient{}
 	p := &Pipeline{
 		client:    mock,
-		epr:       dummyPoolEPR(),
-		commandID: "cmd-id",
+		epr:       dummyEPR(),
+		commandID: mockCommandID,
 	}
 
-	if p.CommandID() != "cmd-id" {
-		t.Errorf("CommandID = %q, want cmd-id", p.CommandID())
+	if p.CommandID() != mockCommandID {
+		t.Errorf("CommandID = %q, want %q", p.CommandID(), mockCommandID)
 	}
 
 	adapter := p.GetAdapter()
 	if adapter == nil {
 		t.Fatal("GetAdapter returned nil")
 	}
-	if adapter.commandID != "cmd-id" {
-		t.Errorf("Adapter commandID = %q, want cmd-id", adapter.commandID)
+	if adapter.commandID != mockCommandID {
+		t.Errorf("Adapter commandID = %q, want %q", adapter.commandID, mockCommandID)
 	}
 
 	if err := p.Close(context.Background()); err != nil {
@@ -199,7 +199,7 @@ func TestWSManTransport_SendPipelineData(t *testing.T) {
 				},
 			}
 
-			transport := NewWSManTransport(mock, dummyPoolEPR(), "")
+			transport := NewWSManTransport(mock, dummyEPR(), "")
 
 			if tt.register {
 				transport.RegisterPipeline(pipelineUUID, wsmanCmdID)
@@ -227,7 +227,7 @@ func TestWSManTransport_SendPipelineData(t *testing.T) {
 
 // TestWSManTransport_RegisterUnregister verifies the pipeline ID lifecycle.
 func TestWSManTransport_RegisterUnregister(t *testing.T) {
-	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyPoolEPR(), "")
+	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyEPR(), "")
 	pipelineID := uuid.New()
 	cmdID := "CMD-123"
 
@@ -255,7 +255,7 @@ func TestWSManTransport_RegisterUnregister(t *testing.T) {
 
 // TestWSManTransport_SendCommand_NoOp verifies SendCommand is a no-op.
 func TestWSManTransport_SendCommand_NoOp(t *testing.T) {
-	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyPoolEPR(), "")
+	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyEPR(), "")
 	if err := transport.SendCommand(uuid.New()); err != nil {
 		t.Errorf("SendCommand returned error: %v", err)
 	}

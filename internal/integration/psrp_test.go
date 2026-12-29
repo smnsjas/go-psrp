@@ -37,6 +37,7 @@ type MockPSRPTransport struct {
 func NewMockPSRPTransport(poolID uuid.UUID) *MockPSRPTransport {
 	return &MockPSRPTransport{
 		poolID:   poolID,
+		objectID: 1,
 		closedCh: make(chan struct{}),
 	}
 }
@@ -151,11 +152,11 @@ func (m *MockPSRPTransport) queuePipelineOutputResponse(pipelineID uuid.UUID, ou
 // queueSessionCapabilityResponse adds a SESSION_CAPABILITY response.
 func (m *MockPSRPTransport) queueSessionCapabilityResponse() {
 	// Server capability response CLIXML
-	capData := []byte(`<Obj RefId="0"><MS>` +
+	capData := []byte(`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS>` +
 		`<Version N="protocolversion">2.3</Version>` +
 		`<Version N="PSVersion">5.1</Version>` +
 		`<Version N="SerializationVersion">1.1.0.1</Version>` +
-		`</MS></Obj>`)
+		`</MS></Obj></Objs>`)
 
 	msg := &messages.Message{
 		Destination: messages.DestinationClient,
@@ -301,7 +302,7 @@ func TestMockPSRPTransport_GeneratesResponses(t *testing.T) {
 	}
 
 	frag := &fragments.Fragment{
-		ObjectID:   0,
+		ObjectID:   1,
 		FragmentID: 0,
 		Start:      true,
 		End:        true,
@@ -363,7 +364,11 @@ func TestPSRPCore_PipelineExecution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}
-	defer pool.Close(ctx)
+	defer func() {
+		if err := pool.Close(ctx); err != nil {
+			t.Errorf("close pool: %v", err)
+		}
+	}()
 
 	// Create a pipeline
 	pl, err := pool.CreatePipeline("Write-Output 'Hello'")

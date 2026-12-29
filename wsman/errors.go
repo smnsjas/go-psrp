@@ -1,9 +1,11 @@
 package wsman
 
 import (
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -48,26 +50,36 @@ func (f *Fault) Error() string {
 
 // IsAccessDenied returns true if the fault indicates access was denied.
 func (f *Fault) IsAccessDenied() bool {
-	if strings.Contains(f.Subcode, "AccessDenied") {
-		return true
-	}
-	// Windows ERROR_ACCESS_DENIED
-	if f.WSManCode == 5 {
-		return true
-	}
-	return false
+	const hresultAccessDenied = 0x80070005
+	// WSMan HRESULTs are signed ints in the public API; conversion preserves their wire bits.
+	return f.subcodeIs("AccessDenied") || f.WSManCode == 5 || uint32(f.WSManCode) == hresultAccessDenied // #nosec G115 -- intentional HRESULT bit pattern
 }
 
 // IsShellNotFound returns true if the fault indicates the shell was not found.
 func (f *Fault) IsShellNotFound() bool {
-	return strings.Contains(f.Subcode, "InvalidSelectors") ||
-		strings.Contains(f.Reason, "shell was not found")
+	const shellNotFound = 0x8033805B
+	return uint32(f.WSManCode) == shellNotFound || // #nosec G115 -- intentional HRESULT bit pattern
+		f.subcodeIs("InvalidSelectors") || f.subcodeIs("InvalidSelectorsInternalError")
 }
 
 // IsTimeout returns true if the fault indicates a timeout.
 func (f *Fault) IsTimeout() bool {
-	return strings.Contains(f.Subcode, "TimedOut") ||
-		strings.Contains(f.Reason, "timed out")
+	const operationTimedOut = 0x80338029               // ERROR_WSMAN_OPERATION_TIMEDOUT
+	return uint32(f.WSManCode) == operationTimedOut || // #nosec G115 -- intentional HRESULT bit pattern
+		f.subcodeIs("TimedOut") || f.subcodeIs("OperationTimeout")
+}
+
+// IsInvalidEnumerationContext reports whether the server rejected the enumeration context.
+func (f *Fault) IsInvalidEnumerationContext() bool {
+	return f.subcodeIs("InvalidEnumerationContext")
+}
+
+func (f *Fault) subcodeIs(name string) bool {
+	_, local, found := strings.Cut(strings.TrimSpace(f.Subcode), ":")
+	if !found {
+		local = strings.TrimSpace(f.Subcode)
+	}
+	return local == name
 }
 
 // IsFault returns true if the error is a WSMan Fault.
@@ -79,32 +91,7 @@ func IsFault(err error) bool {
 // ParseFault parses a SOAP response and returns a Fault if present.
 // Returns nil if the response does not contain a fault.
 func ParseFault(data []byte) (*Fault, error) {
-	// Quick check if this might be a fault
-	if !strings.Contains(string(data), "<s:Fault") &&
-		!strings.Contains(string(data), ":Fault") {
-		return nil, nil
-	}
-
-	var env faultEnvelope
-	if err := xml.Unmarshal(data, &env); err != nil {
-		return nil, fmt.Errorf("parse fault: %w", err)
-	}
-
-	// Check if fault is present
-	if env.Body.Fault.Code.Value == "" {
-		return nil, nil
-	}
-
-	fault := &Fault{
-		Code:      env.Body.Fault.Code.Value,
-		Subcode:   env.Body.Fault.Code.Subcode.Value,
-		Reason:    env.Body.Fault.Reason.Text,
-		WSManCode: env.Body.Fault.Detail.WSManFault.Code,
-		Machine:   env.Body.Fault.Detail.WSManFault.Machine,
-		Message:   env.Body.Fault.Detail.WSManFault.Message,
-	}
-
-	return fault, nil
+	return decodeSOAPResponse(data, xml.Name{}, nil)
 }
 
 // CheckFault parses a response and returns an error if it contains a fault.
@@ -119,27 +106,118 @@ func CheckFault(data []byte) error {
 	return nil
 }
 
-// faultEnvelope is the XML structure for parsing SOAP faults.
-type faultEnvelope struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		Fault struct {
-			Code struct {
-				Value   string `xml:"Value"`
-				Subcode struct {
-					Value string `xml:"Value"`
-				} `xml:"Subcode"`
-			} `xml:"Code"`
-			Reason struct {
-				Text string `xml:"Text"`
-			} `xml:"Reason"`
-			Detail struct {
-				WSManFault struct {
-					Code    int    `xml:"Code,attr"`
-					Machine string `xml:"Machine,attr"`
-					Message string `xml:"Message"`
-				} `xml:"WSManFault"`
-			} `xml:"Detail"`
-		} `xml:"Fault"`
-	} `xml:"Body"`
+func decodeSOAPResponse(data []byte, expected xml.Name, out any) (*Fault, error) {
+	if len(bytes.TrimSpace(data)) == 0 && out == nil {
+		return nil, nil
+	}
+	env := struct {
+		XMLName xml.Name      `xml:"http://www.w3.org/2003/05/soap-envelope Envelope"`
+		Body    *responseBody `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
+	}{Body: &responseBody{expected: expected, out: out}}
+	d := xml.NewDecoder(bytes.NewReader(data))
+	if err := d.Decode(&env); err != nil {
+		return nil, fmt.Errorf("decode SOAP response: %w", err)
+	}
+	for {
+		token, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode SOAP response: %w", err)
+		}
+		switch value := token.(type) {
+		case xml.Comment, xml.ProcInst:
+			continue
+		case xml.CharData:
+			if len(bytes.TrimSpace(value)) == 0 {
+				continue
+			}
+		}
+		return nil, errors.New("trailing data in SOAP response")
+	}
+	if !env.Body.decoded {
+		return nil, errors.New("missing SOAP response body")
+	}
+	if out != nil && !env.Body.matched && env.Body.fault == nil {
+		return nil, fmt.Errorf("missing SOAP %s response", expected.Local)
+	}
+	return env.Body.fault, nil
+}
+
+type responseBody struct {
+	expected xml.Name
+	out      any
+	fault    *Fault
+	decoded  bool
+	matched  bool
+}
+
+func (b *responseBody) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
+	if b.decoded {
+		return errors.New("duplicate SOAP response body")
+	}
+	b.decoded = true
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch elem := token.(type) {
+		case xml.StartElement:
+			switch {
+			case elem.Name == (xml.Name{Space: NsSoap, Local: "Fault"}):
+				if b.fault != nil {
+					return errors.New("duplicate SOAP fault")
+				}
+				b.fault, err = decodeFault(d, &elem)
+			case b.out != nil && elem.Name.Local == b.expected.Local &&
+				(b.expected.Space == "" || elem.Name.Space == b.expected.Space):
+				if b.matched {
+					return fmt.Errorf("duplicate SOAP %s response", elem.Name.Local)
+				}
+				b.matched = true
+				err = d.DecodeElement(b.out, &elem)
+			default:
+				err = d.Skip()
+			}
+			if err != nil {
+				return err
+			}
+		case xml.EndElement:
+			return nil
+		}
+	}
+}
+
+func decodeFault(d *xml.Decoder, start *xml.StartElement) (*Fault, error) {
+	var wire struct {
+		Code struct {
+			Value   string `xml:"Value"`
+			Subcode struct {
+				Value string `xml:"Value"`
+			} `xml:"Subcode"`
+		} `xml:"Code"`
+		Reason struct {
+			Text string `xml:"Text"`
+		} `xml:"Reason"`
+		Detail struct {
+			WSManFault struct {
+				Code    int    `xml:"Code,attr"`
+				Machine string `xml:"Machine,attr"`
+				Message string `xml:"Message"`
+			} `xml:"WSManFault"`
+		} `xml:"Detail"`
+	}
+	if err := d.DecodeElement(&wire, start); err != nil {
+		return nil, err
+	}
+	return &Fault{
+		Code:      wire.Code.Value,
+		Subcode:   wire.Code.Subcode.Value,
+		Reason:    wire.Reason.Text,
+		WSManCode: wire.Detail.WSManFault.Code,
+		Machine:   wire.Detail.WSManFault.Machine,
+		Message:   wire.Detail.WSManFault.Message,
+	}, nil
 }

@@ -52,13 +52,17 @@ func TestPoolSemaphore_QueueLimit(t *testing.T) {
 	ctx := context.Background()
 
 	// Fill capacity
-	sem.Acquire(ctx)
+	if err := sem.Acquire(ctx); err != nil {
+		t.Error(err)
+	}
 
 	// Fill queue (1 waiter)
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
-		sem.Acquire(ctx) // This should block and count as queued
+		if err := sem.Acquire(ctx); err != nil {
+			t.Error(err)
+		} // This should block and count as queued
 	}()
 
 	// Give goroutine time to enter Acquire and increment queue count
@@ -109,7 +113,9 @@ func TestPoolSemaphore_ContextCancel(t *testing.T) {
 	sem := newPoolSemaphore(1, -1, time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 
-	sem.Acquire(ctx) // Fill
+	if err := sem.Acquire(ctx); err != nil {
+		t.Error(err)
+	} // Fill
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
@@ -151,7 +157,7 @@ func TestPoolSemaphore_Concurrency(t *testing.T) {
 			if concurrencyCount > maxObserved {
 				maxObserved = concurrencyCount
 			}
-			if concurrencyCount > int32(maxRunspaces) {
+			if int(concurrencyCount) > maxRunspaces {
 				t.Errorf("Exceeded max capacity! %d > %d", concurrencyCount, maxRunspaces)
 			}
 			mu.Unlock()

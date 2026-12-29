@@ -59,8 +59,9 @@ func TestClient_Keepalive(t *testing.T) {
 	cfg := Config{
 		KeepAliveInterval: 50 * time.Millisecond,
 		AuthType:          AuthBasic,
-		Username:          "user",
-		Password:          "pass",
+		UseTLS:            true,
+		Username:          testUsername,
+		Password:          testPassword,
 	}
 
 	c, err := New("host", cfg)
@@ -73,33 +74,9 @@ func TestClient_Keepalive(t *testing.T) {
 		return backend, nil
 	}
 
-	// We can manually start keepalive to avoid full Connect flow overhead/mocking
-	// Since we are inside `package client`, we can hack `c.psrpPool`?
-	// But `c.psrpPool` is created in `Connect`.
-	// If we skip `Connect`, `c.psrpPool` is nil, and keepalive loop aborts.
-
-	// So we MUST call `Connect`.
-	// Connect calls backend.Connect(), backend.Transport(), then runspace.New(), then pool.Connect()
-	// runspace.Pool.Connect() sends handshake messages.
-	// Our spyTransport ignores reads (blocks).
-	// runspace.Pool.Connect() expects responses! It will timeout.
-
-	// So `c.Connect()` will fail or block.
-
-	// APPROACH B: Manually set up the client state for keepalive.
 	c.mu.Lock()
-	// Mock the pool
-	// We use runspace.New() which creates a real pool with our spy transport.
 	c.psrpPool = runspace.New(transport, c.poolID)
-
-	// CRITICAL: We must transition pool to StateOpened so SendGetAvailableRunspaces works.
-	// We use SkipHandshakeSend = true to bypass network handshake and force state transition.
-	c.psrpPool.SkipHandshakeSend = true
-	if err := c.psrpPool.Connect(context.Background()); err != nil {
-		c.mu.Unlock()
-		t.Fatalf("Fake connect failed: %v", err)
-	}
-
+	c.psrpPool.ResumeOpened()
 	// We need to set backend too for startKeepalive check (if any?)
 	c.backend = backend
 	c.connected = true

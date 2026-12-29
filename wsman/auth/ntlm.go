@@ -2,13 +2,14 @@ package auth
 
 import (
 	"encoding/base64"
+	"encoding/binary"
+	"errors"
 	"fmt"
-	"log/slog"
+	"math"
 	"net/http"
-	"strings"
-	"sync"
 
 	"github.com/Azure/go-ntlmssp"
+	"github.com/go-krb5/krb5/gssapi"
 	ntlmcbt "github.com/smnsjas/go-ntlm-cbt"
 )
 
@@ -43,167 +44,185 @@ func NewNTLMAuth(creds Credentials, opts ...NTLMAuthOption) *NTLMAuth {
 
 // Name returns the authentication scheme name.
 func (a *NTLMAuth) Name() string {
-	return "NTLM"
+	return schemeNTLM
 }
 
-// Transport wraps an http.RoundTripper with NTLM authentication.
-// Uses github.com/Azure/go-ntlmssp for the NTLM handshake logic (connection management),
-// and a custom injector to add CBT support if enabled.
+// Transport requires a standard *http.Transport with verified HTTPS.
+// It clones the base to isolate connection-oriented NTLM authentication.
 func (a *NTLMAuth) Transport(base http.RoundTripper) http.RoundTripper {
-	var ntlmTransport http.RoundTripper
-
-	// If CBT is enabled, we wrap the base transport with our injector.
-	// The injector sits BELOW go-ntlmssp.
-	// client -> credentialsRT -> go-ntlmssp -> cbtInjector -> base
-	if a.enableCBT {
-		injector := &cbtInjectorRoundTripper{
-			base:  base,
-			creds: a.creds,
-		}
-		ntlmTransport = injector
-	} else {
-		ntlmTransport = base
-	}
-
-	// The ntlmssp.Negotiator expects credentials via SetBasicAuth on each request.
-	// We wrap it with credentialsRoundTripper that adds the auth header.
-	return &credentialsRoundTripper{
-		creds: a.creds,
-		base: ntlmssp.Negotiator{
-			RoundTripper: ntlmTransport,
-		},
+	return &ntlmRoundTripper{
+		base:      connectionAuthTransport(base),
+		creds:     a.creds,
 		enableCBT: a.enableCBT,
+		gate:      make(chan struct{}, 1),
 	}
 }
 
-// credentialsRoundTripper adds Basic auth headers to each request.
-// The ntlmssp.Negotiator will intercept these and convert to NTLM.
-type credentialsRoundTripper struct {
-	creds     Credentials
+type ntlmRoundTripper struct {
 	base      http.RoundTripper
+	creds     Credentials
 	enableCBT bool
+	gate      chan struct{}
 }
 
-func (c *credentialsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Clone the request to avoid modifying the original
-	reqCopy := req.Clone(req.Context())
-
-	// Set Basic auth - ntlmssp.Negotiator will convert this to NTLM
-	username := c.creds.Username
-	if c.creds.Domain != "" {
-		username = c.creds.Domain + "\\" + c.creds.Username
+func (rt *ntlmRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := requireVerifiedTLS(req, rt.base); err != nil {
+		return nil, err
 	}
-
-	reqCopy.SetBasicAuth(username, c.creds.Password)
-
-	return c.base.RoundTrip(reqCopy)
-}
-
-// cbtInjectorRoundTripper intercepts NTLM messages to inject Channel Binding Tokens.
-// It relies on go-ntlmssp to drive the handshake state machine.
-type cbtInjectorRoundTripper struct {
-	base  http.RoundTripper
-	creds Credentials
-
-	// State for the handshake (protected by lock if reused, but RoundTrippers are usually per-client)
-	mu            sync.Mutex
-	lastChallenge []byte
-	pendingCBT    *ntlmcbt.GSSChannelBindings
-}
-
-func (rt *cbtInjectorRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	// 1. Inspect Request for NTLM
-	authHeader := req.Header.Get("Authorization")
-	upperAuth := strings.ToUpper(authHeader)
-
-	// Check for NTLM or Negotiate prefix
-	var encoded string
-	var prefix string
-	if strings.HasPrefix(upperAuth, "NTLM ") {
-		encoded = strings.TrimSpace(authHeader[5:]) // Len("NTLM ") = 5
-		prefix = "NTLM "
-	} else if strings.HasPrefix(upperAuth, "NEGOTIATE ") {
-		encoded = strings.TrimSpace(authHeader[10:]) // Len("Negotiate ") = 10
-		prefix = "Negotiate "
-	}
-
-	if len(encoded) > 0 {
-		// Try to decode
-		data, err := base64.StdEncoding.DecodeString(encoded)
-		if err == nil && len(data) > 8 && string(data[:8]) == "NTLMSSP\x00" {
-			// Check message type (offset 8, 4 bytes, uint32 little endian)
-			msgType := uint32(data[8]) | uint32(data[9])<<8 | uint32(data[10])<<16 | uint32(data[11])<<24
-
-			if msgType == 3 {
-				// It's a Type 3 Authenticate message!
-				rt.mu.Lock()
-				challenge := rt.lastChallenge
-				cbt := rt.pendingCBT
-				rt.mu.Unlock()
-
-				if len(challenge) > 0 && cbt != nil {
-					// Re-generate Type 3 with CBT
-					username := rt.creds.Username
-					if rt.creds.Domain != "" {
-						username = rt.creds.Domain + "\\" + rt.creds.Username
-					}
-
-					negotiator := ntlmcbt.NewNegotiator(cbt)
-					newType3, err := negotiator.ChallengeResponse(challenge, username, rt.creds.Password)
-					if err == nil {
-						// Replace the header use correct prefix
-						req.Header.Set("Authorization", prefix+base64.StdEncoding.EncodeToString(newType3))
-						slog.Debug("Injected NTLM CBT into Type 3 message", "component", "ntlm", "cbt_md5", fmt.Sprintf("%x", cbt.MD5Hash()))
-					} else {
-						slog.Warn("Failed to generate CBT Type 3 message", "component", "ntlm", "error", err)
-					}
-				}
-			}
-		}
-	}
-
-	// 2. Pass to Base
-	resp, err := rt.base.RoundTrip(req)
+	body, err := requestBody(req)
 	if err != nil {
 		return nil, err
 	}
-
-	// 3. Inspect Response for NTLM Challenge (Type 2)
-	if resp.StatusCode == http.StatusUnauthorized {
-		wwwAuth := resp.Header.Get("WWW-Authenticate")
-		// Could be "NTLM <base64>" or "Negotiate <base64>"
-		upper := strings.ToUpper(wwwAuth)
-		if strings.Contains(upper, "NTLM") || strings.Contains(upper, "NEGOTIATE") {
-			// Extract challenge
-			parts := strings.SplitN(wwwAuth, " ", 2)
-			if len(parts) == 2 {
-				// Verify scheme
-				scheme := strings.ToUpper(parts[0])
-				if scheme == "NTLM" || scheme == "NEGOTIATE" {
-					challenge, err := base64.StdEncoding.DecodeString(strings.TrimSpace(parts[1]))
-					if err == nil && len(challenge) > 8 && string(challenge[:8]) == "NTLMSSP\x00" {
-						// Validate Type 2
-						msgType := uint32(challenge[8]) | uint32(challenge[9])<<8 | uint32(challenge[10])<<16 | uint32(challenge[11])<<24
-						if msgType == 2 {
-							// Captured Type 2!
-
-							// Compute CBT from TLS
-							var cb *ntlmcbt.GSSChannelBindings
-							if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
-								cb = ntlmcbt.ComputeTLSServerEndpoint(resp.TLS.PeerCertificates[0])
-								slog.Debug("Captured NTLM Type 2 Challenge, computed CBT", "component", "ntlm", "cbt_md5", fmt.Sprintf("%x", cb.MD5Hash()))
-							}
-
-							rt.mu.Lock()
-							rt.lastChallenge = challenge
-							rt.pendingCBT = cb
-							rt.mu.Unlock()
-						}
-					}
-				}
-			}
-		}
+	select {
+	case rt.gate <- struct{}{}:
+		defer func() { <-rt.gate }()
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
 	}
 
-	return resp, nil
+	// Reusing a connection already authenticated with NTLM needs no token.
+	resp, _, err := authRoundTrip(rt.base, requestWithBody(req, body), nil)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		return resp, err
+	}
+	scheme, _ := authChallenge(resp.Header, schemeNTLM, schemeNegotiate)
+	if scheme == "" {
+		return resp, nil
+	}
+
+	// A server may already have sent a challenge. A new exchange always
+	// starts by sending its own Type 1 so Type 2 belongs to this context.
+	drainAuthResponse(resp)
+	return rt.authenticate(req, body, scheme)
+}
+
+func (rt *ntlmRoundTripper) authenticate(req *http.Request, body []byte, scheme string) (*http.Response, error) {
+	initial, err := ntlmssp.NewNegotiateMessage("", "")
+	if err != nil {
+		return nil, fmt.Errorf("create NTLM negotiate message: %w", err)
+	}
+	probe := requestWithBody(req, nil)
+	setAuthToken(probe, scheme, initial)
+	challengeResp, conn, err := authRoundTrip(rt.base, probe, nil)
+	if err != nil {
+		return nil, err
+	}
+	if challengeResp.StatusCode != http.StatusUnauthorized {
+		if challengeResp.StatusCode >= http.StatusMultipleChoices {
+			return challengeResp, nil
+		}
+		drainAuthResponse(challengeResp)
+		return nil, errors.New("NTLM authentication did not return a challenge")
+	}
+
+	if conn == nil || challengeResp.TLS == nil || len(challengeResp.TLS.VerifiedChains) == 0 {
+		drainAuthResponse(challengeResp)
+		return nil, errors.New("NTLM requires a challenge on a verified TLS connection")
+	}
+	_, encoded := authChallenge(challengeResp.Header, scheme)
+	challenge, err := parseNTLMChallenge(encoded)
+	drainAuthResponse(challengeResp)
+	if err != nil {
+		return nil, err
+	}
+	username := rt.creds.Username
+	if rt.creds.Domain != "" {
+		username = rt.creds.Domain + "\\" + username
+	}
+	auth, err := rt.authenticateMessage(challenge, challengeResp, username)
+	if err != nil {
+		return nil, fmt.Errorf("create NTLM authenticate message: %w", err)
+	}
+
+	final := requestWithBody(req, body)
+	setAuthToken(final, scheme, auth)
+	resp, _, err := authRoundTrip(rt.base, final, conn)
+	return resp, err
+}
+
+func parseNTLMChallenge(encoded string) ([]byte, error) {
+	challenge, err := base64.StdEncoding.DecodeString(encoded)
+	const ntlmSignature = "NTLMSSP\x00"
+	const fixedChallengeSize = 48
+	if err != nil || len(challenge) < fixedChallengeSize ||
+		string(challenge[:len(ntlmSignature)]) != ntlmSignature ||
+		binary.LittleEndian.Uint32(challenge[len(ntlmSignature):]) != 2 {
+		return nil, errors.New("invalid NTLM challenge header")
+	}
+	return challenge, nil
+}
+
+func (rt *ntlmRoundTripper) authenticateMessage(challenge []byte, resp *http.Response, username string) ([]byte, error) {
+	if err := validateNTLMTargetInfo(challenge, rt.enableCBT); err != nil {
+		return nil, err
+	}
+	if !rt.enableCBT {
+		return ntlmssp.NewAuthenticateMessage(challenge, username, rt.creds.Password, nil)
+	}
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || len(resp.TLS.VerifiedChains) == 0 {
+		return nil, errors.New("NTLM channel binding requires a verified TLS peer certificate")
+	}
+	binding, err := gssapi.NewChannelBindingTLSServerEndPointFromState(resp.TLS)
+	if err != nil {
+		return nil, fmt.Errorf("derive NTLM TLS channel binding: %w", err)
+	}
+	cb := &ntlmcbt.GSSChannelBindings{ApplicationData: binding.ApplicationData}
+	return ntlmcbt.NewNegotiator(cb).ChallengeResponse(challenge, username, rt.creds.Password)
+}
+
+// Both TargetInfo and the complete NTLMv2 response use 16-bit lengths.
+// Check the response size before the provider serializes either field.
+func validateNTLMTargetInfo(challenge []byte, binding bool) error {
+	const minHeaderSize = 48
+	const responseOverhead = 16 + 28 + 4 // proof, fixed client challenge and reserved bytes
+	const bindingFieldSize = 4 + 16      // AV header and channel binding
+	if len(challenge) < minHeaderSize {
+		return errors.New("incomplete NTLM challenge")
+	}
+	length := int(binary.LittleEndian.Uint16(challenge[40:42]))
+	if length == 0 && !binding {
+		return nil
+	}
+	limit := math.MaxUint16 - responseOverhead
+	if binding {
+		limit -= bindingFieldSize
+	}
+	offset := uint64(binary.LittleEndian.Uint32(challenge[44:48]))
+	if length < 4 || length > limit || offset < minHeaderSize || offset+uint64(length) > uint64(len(challenge)) {
+		return errors.New("invalid NTLM target information")
+	}
+	if err := validateTargetPairs(challenge[offset : offset+uint64(length)]); err != nil {
+		return err
+	}
+	if !binding {
+		return nil
+	}
+	// Rewriting TargetInfo must preserve the position of TargetName.
+	nameLength := binary.LittleEndian.Uint16(challenge[12:14])
+	nameOffset := uint64(binary.LittleEndian.Uint32(challenge[16:20]))
+	if nameLength > 0 && (nameOffset < minHeaderSize || nameOffset+uint64(nameLength) > offset) {
+		return errors.New("invalid NTLM target name for channel binding")
+	}
+	return nil
+}
+
+func validateTargetPairs(data []byte) error {
+	for len(data) >= 4 {
+		id := binary.LittleEndian.Uint16(data)
+		size := int(binary.LittleEndian.Uint16(data[2:]))
+		data = data[4:]
+		if id == 0 && size == 0 && len(data) == 0 {
+			return nil
+		}
+		// MsvAvTimestamp is copied into the fixed-width client challenge.
+		if id == 0 || size > len(data) || (id == 7 && size != 8) {
+			break
+		}
+		data = data[size:]
+	}
+	return errors.New("invalid NTLM target information fields")
+}
+
+func (rt *ntlmRoundTripper) CloseIdleConnections() {
+	closeIdleConnections(rt.base)
 }

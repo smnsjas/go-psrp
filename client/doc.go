@@ -10,7 +10,7 @@
 //
 //	cfg := client.DefaultConfig()
 //	cfg.Username = "administrator"
-//	cfg.Password = "password"
+//	cfg.Password = os.Getenv("PSRP_PASSWORD")
 //	cfg.UseTLS = true
 //
 //	c, err := client.New("server.example.com", cfg)

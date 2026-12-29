@@ -162,7 +162,8 @@ func (cb *CircuitBreaker) updateState(err error) {
 
 	if err == nil {
 		// Success
-		if cb.state == StateHalfOpen {
+		switch cb.state {
+		case StateHalfOpen:
 			cb.successes++
 			// Only close if we've reached the success threshold
 			if cb.successes >= cb.successThreshold {
@@ -170,7 +171,7 @@ func (cb *CircuitBreaker) updateState(err error) {
 				cb.failures = 0
 				cb.successes = 0
 			}
-		} else if cb.state == StateClosed {
+		case StateClosed:
 			cb.failures = 0
 		}
 		return

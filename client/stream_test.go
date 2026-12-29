@@ -18,11 +18,11 @@ import (
 func TestExecuteStream_Streaming(t *testing.T) {
 	// Setup mock backend
 	pr, pw := io.Pipe()
-	defer pr.Close()
+	defer func() { _ = pr.Close() }()
 
 	mockBackend := &MockBackend{
 		PrepareFunc: func(ctx context.Context, p *pipeline.Pipeline, payload string) (io.Reader, func(), error) {
-			return pr, func() { pr.Close() }, nil
+			return pr, func() { _ = pr.Close() }, nil
 		},
 	}
 
@@ -32,7 +32,6 @@ func TestExecuteStream_Streaming(t *testing.T) {
 		connected: true,
 		psrpPool:  runspace.New(&DummyReadWriter{}, uuid.New()),
 		semaphore: newPoolSemaphore(1, 0, time.Second),
-		callID:    newCallIDManager(),
 	}
 	c.psrpPool.ResumeOpened()
 
@@ -76,19 +75,19 @@ func TestExecuteStream_Streaming(t *testing.T) {
 
 	// Producer goroutine (simulating server)
 	go func() {
-		defer pw.Close()
+		defer func() { _ = pw.Close() }()
 		// 1. Send first output
-		sendOutput(t, pw, int32(1))
+		sendOutput(t, pipelineFixture{pw, stream.pipeline.ID()}, int32(1))
 
 		// 2. Wait a bit (simulate delay between outputs)
 		// Real test: if consumer gets first output before second is sent, it's streaming!
 		time.Sleep(50 * time.Millisecond)
 
 		// 3. Send second output
-		sendOutput(t, pw, int32(2))
+		sendOutput(t, pipelineFixture{pw, stream.pipeline.ID()}, int32(2))
 
 		// 4. Complete
-		sendState(t, pw, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+		sendState(t, pipelineFixture{pw, stream.pipeline.ID()}, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
 	}()
 
 	// Verify we got the first output

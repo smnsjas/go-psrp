@@ -2,10 +2,14 @@ package winrs
 
 import (
 	"context"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/smnsjas/go-psrp/wsman"
 )
+
+const mockShellID = "test-shell-id"
 
 // mockTransport implements Transport for testing.
 type mockTransport struct {
@@ -22,7 +26,7 @@ func (m *mockTransport) Create(ctx context.Context, options map[string]string, x
 		return m.createFn(ctx, options, xml)
 	}
 	return &wsman.EndpointReference{
-		Selectors: []wsman.Selector{{Name: "ShellId", Value: "test-shell-id"}},
+		Selectors: []wsman.Selector{{Name: "ShellId", Value: mockShellID}},
 	}, nil
 }
 
@@ -78,9 +82,9 @@ func TestNewShell(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "with working directory",
+			name:    "working directory requires shell settings support",
 			opts:    []Option{WithWorkingDirectory("C:\\temp")},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name:    "with codepage",
@@ -93,9 +97,9 @@ func TestNewShell(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "with environment",
+			name:    "environment requires shell settings support",
 			opts:    []Option{WithEnvironment(map[string]string{"VAR": "value"})},
-			wantErr: false,
+			wantErr: true,
 		},
 	}
 
@@ -108,8 +112,8 @@ func TestNewShell(t *testing.T) {
 				return
 			}
 			if err == nil {
-				if shell.ID() != "test-shell-id" {
-					t.Errorf("shell.ID() = %q, want %q", shell.ID(), "test-shell-id")
+				if shell.ID() != mockShellID {
+					t.Errorf("shell.ID() = %q, want %q", shell.ID(), mockShellID)
 				}
 				if err := shell.Close(context.Background()); err != nil {
 					t.Errorf("shell.Close() error = %v", err)
@@ -225,5 +229,56 @@ func TestProcess_Signal(t *testing.T) {
 
 	if !signalCalled {
 		t.Error("Signal() did not call transport.Signal")
+	}
+}
+
+func TestShellCloseRetriesFailedDelete(t *testing.T) {
+	calls := 0
+	transport := &mockTransport{deleteFn: func(context.Context, *wsman.EndpointReference) error {
+		calls++
+		if calls == 1 {
+			return io.ErrUnexpectedEOF
+		}
+		return &wsman.Fault{Subcode: "wsman:InvalidSelectors"}
+	}}
+	shell, err := NewShell(t.Context(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shell.Close(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("first close returned %v", err)
+	}
+	if _, err := shell.Start(t.Context(), "cmd.exe"); !errors.Is(err, ErrShellClosed) {
+		t.Fatalf("start during pending cleanup returned %v", err)
+	}
+	for range 2 {
+		if err := shell.Close(t.Context()); err != nil {
+			t.Fatalf("repeated close returned %v", err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("delete called %d times", calls)
+	}
+}
+
+func TestRunKeepsPartialOutputAndTerminalError(t *testing.T) {
+	calls := 0
+	transport := &mockTransport{receiveFn: func(context.Context, *wsman.EndpointReference, string) (*wsman.ReceiveResult, error) {
+		calls++
+		return &wsman.ReceiveResult{Stdout: []byte("partial"), Stderr: []byte("diagnostic")}, io.ErrUnexpectedEOF
+	}}
+	shell, err := NewShell(t.Context(), transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc, err := shell.Run(t.Context(), "cmd.exe")
+	if !errors.Is(err, io.ErrUnexpectedEOF) || proc == nil {
+		t.Fatalf("run result=%v err=%v", proc, err)
+	}
+	if string(proc.Stdout()) != "partial" || string(proc.Stderr()) != "diagnostic" || proc.ExitCode() != -1 {
+		t.Fatal("lost partial output or reported success when status was unknown")
+	}
+	if err := proc.Wait(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 {
+		t.Fatalf("repeated wait made %d receives and returned %v", calls, err)
 	}
 }
