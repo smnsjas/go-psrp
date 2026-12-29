@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
@@ -190,6 +191,9 @@ func TestSubscribeOptionsValidation(t *testing.T) {
 		"oversize event capacity": {EventBuffer: 65537},
 		"oversize error capacity": {ErrorBuffer: 65537},
 		"negative pull timeout":   {PullTimeout: -time.Second},
+		"negative max elements":   {PullOptions: wsman.PullOptions{MaxElements: -1}},
+		"negative max time":       {PullOptions: wsman.PullOptions{MaxTime: -time.Second}},
+		"negative server timeout": {PullOptions: wsman.PullOptions{OperationTimeout: -time.Second}},
 		"unknown overflow policy": {OverflowPolicy: 99},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -205,7 +209,7 @@ func TestSubscribeOptionsValidation(t *testing.T) {
 }
 
 // subscribeWithPull uses a real WSMan client with a scripted HTTP peer.
-func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Context) (string, error)) *EventSubscription {
+func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Context, string) (string, error)) *EventSubscription {
 	t.Helper()
 	c, err := New("https://server", Config{Username: testUsername, Password: testPassword, AuthType: AuthBasic})
 	if err != nil {
@@ -223,7 +227,7 @@ func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Co
 			response = `<SubscribeResponse><EnumerationContext>ctx</EnumerationContext>
 				<SubscriptionManager><Address>http://mgr</Address></SubscriptionManager></SubscribeResponse>`
 		case strings.Contains(body, "<wsen:Pull "):
-			items, err := pull(req.Context())
+			items, err := pull(req.Context(), body)
 			if err != nil {
 				return nil, err
 			}
@@ -256,7 +260,7 @@ func TestSubscribeDropNewestCountsBatchesWithFullErrorQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pulls := 0
 		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, ErrorBuffer: 1}
-		sub := subscribeWithPull(t, opts, func(context.Context) (string, error) {
+		sub := subscribeWithPull(t, opts, func(context.Context, string) (string, error) {
 			pulls++
 			return fmt.Sprintf("<Event>%d</Event><Event/>", pulls), nil
 		})
@@ -281,7 +285,7 @@ func TestSubscribeBlockResumesAndStopsOnClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pulls := 0
 		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, OverflowPolicy: EventOverflowBlock}
-		sub := subscribeWithPull(t, opts, func(context.Context) (string, error) {
+		sub := subscribeWithPull(t, opts, func(context.Context, string) (string, error) {
 			pulls++
 			return fmt.Sprintf("<Event>%d</Event>", pulls), nil
 		})
@@ -319,7 +323,7 @@ func TestSubscribePullTimeout(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				sub := subscribeWithPull(t, tt.opts, func(ctx context.Context) (string, error) {
+				sub := subscribeWithPull(t, tt.opts, func(ctx context.Context, _ string) (string, error) {
 					deadline, ok := ctx.Deadline()
 					if !ok || time.Until(deadline) != tt.want {
 						t.Errorf("pull timeout = %v, want %v", time.Until(deadline), tt.want)
@@ -337,6 +341,41 @@ func TestSubscribePullTimeout(t *testing.T) {
 					}
 				} else if !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatalf("expected Pull deadline error, got %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestSubscribePullRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name                       string
+		pull                       wsman.PullOptions
+		elements, maxTime, timeout string
+	}{
+		{"defaults", wsman.PullOptions{}, "100", "PT5S", "PT20S"},
+		{"custom", wsman.PullOptions{MaxElements: 12, MaxTime: 1500 * time.Millisecond, OperationTimeout: 8 * time.Second}, "12", "PT1.5S", "PT8S"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				opts := SubscribeOptions{PullTimeout: 9 * time.Second, PullOptions: tt.pull}
+				sub := subscribeWithPull(t, opts, func(ctx context.Context, body string) (string, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) != opts.PullTimeout {
+						t.Error("unexpected client deadline")
+					}
+					for tag, value := range map[string]string{
+						"wsen:MaxElements": tt.elements, "wsen:MaxTime": tt.maxTime, "w:OperationTimeout": tt.timeout,
+					} {
+						want := fmt.Sprintf("<%s>%s</%s>", tag, value, tag)
+						if strings.Count(body, want) != 1 {
+							t.Errorf("expected one %s in %s", want, body)
+						}
+					}
+					return "<Event/>", nil
+				})
+				if _, ok := <-sub.Events; !ok {
+					t.Fatal("no event delivered")
 				}
 			})
 		})

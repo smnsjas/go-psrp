@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -12,6 +13,53 @@ import (
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
+
+func TestClientPipelineChannelCapacity(t *testing.T) {
+	for _, n := range []int{-1, pipeline.MaxChannelCapacity + 1} {
+		cfg := DefaultConfig()
+		cfg.PipelineChannelCapacity = n
+		if err := cfg.validateSessionLimits(); err == nil {
+			t.Fatalf("invalid capacity %d", n)
+		}
+	}
+	for _, restore := range []bool{false, true} {
+		open := func(p *runspace.Pool) error {
+			if p.PipelineChannelCapacity() != 7 {
+				t.Fatal("pool opened before capacity was set")
+			}
+			p.ResumeOpened()
+			return nil
+		}
+		b := &MockBackend{
+			InitFunc:     func(_ context.Context, p *runspace.Pool) error { return open(p) },
+			ReattachFunc: func(_ context.Context, p *runspace.Pool, _ string) error { return open(p) },
+		}
+		c := &Client{config: Config{PipelineChannelCapacity: 7}, backend: b, connected: true}
+		pool, err := c.openPool(t.Context(), b, connectionRequest{poolID: uuid.New(), restore: restore}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.psrpPool = pool
+		var pl *pipeline.Pipeline
+		if restore {
+			id := uuid.New()
+			job := &asyncJob{commandID: id.String(), reader: strings.NewReader("")}
+			pl, err = c.prepareRecoveryPipeline(t.Context(), pool, b, job, id, b.ShellID())
+		} else {
+			pl, _, _, err = c.startPipeline(t.Context(), "1")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cap(pl.Output()) != 7 || cap(pl.Error()) != 7 {
+			t.Errorf("restore=%v: unexpected stream capacities", restore)
+		}
+		pl.Cancel()
+		if err = pool.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestPipelineChannelTimeout(t *testing.T) {
 	for _, tt := range []struct {

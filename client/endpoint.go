@@ -14,6 +14,7 @@ import (
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/auth"
 	"github.com/smnsjas/go-psrp/wsman/transport"
+	"github.com/smnsjas/go-psrpcore/pipeline"
 )
 
 const (
@@ -46,6 +47,9 @@ func (c *Config) Validate() error {
 }
 
 func (c *Config) validateSessionLimits() error {
+	if c.PipelineChannelCapacity < 0 || c.PipelineChannelCapacity > pipeline.MaxChannelCapacity {
+		return fmt.Errorf("pipeline channel capacity must be between 0 and %d", pipeline.MaxChannelCapacity)
+	}
 	if c.MaxMessageBytes < 0 || c.MaxOutputBytes < 0 ||
 		min(c.Timeout, c.RunspaceOpenTimeout, c.KeepAliveInterval, c.PipelineChannelTimeout) < 0 {
 		return errors.New("negative session limit or timeout")

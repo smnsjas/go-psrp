@@ -192,6 +192,10 @@ type Config struct {
 	// Zero keeps the core default (five seconds). Drain all streams promptly.
 	PipelineChannelTimeout time.Duration
 
+	// PipelineChannelCapacity is the record capacity of each of seven pipeline
+	// streams. Zero selects 100. This is independent of event subscriptions.
+	PipelineChannelCapacity int
+
 	// AuthType specifies the authentication type (Basic, NTLM, or Kerberos).
 	AuthType AuthType
 

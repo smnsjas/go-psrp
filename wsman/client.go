@@ -1,6 +1,7 @@
 package wsman
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -761,28 +762,20 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 	}
 	env.WithBody(bodyBytes)
 
-	var resp SubscribeResponse
+	var resp struct {
+		SubscriptionManager managerReply `xml:"SubscriptionManager"`
+		Expires             string       `xml:"Expires"`
+		EnumerationContext  string       `xml:"EnumerationContext"`
+	}
 	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "SubscribeResponse"}, &resp); err != nil {
 		return nil, fmt.Errorf("subscribe: %w", err)
 	}
-	if resp.EnumerationContext == "" || resp.SubscriptionManager.Address == "" {
+	if resp.EnumerationContext == "" || strings.TrimSpace(resp.SubscriptionManager.Address) == "" {
 		return nil, errors.New("subscribe response is missing its pull context or subscription manager")
 	}
-	sub := &Subscription{
-		EnumerationContext: resp.EnumerationContext,
-		Expires:            resp.Expires,
-		Manager:            &resp.SubscriptionManager,
-	}
-
-	// Try to find SubscriptionId in Selectors
-	for _, s := range sub.Manager.Selectors {
-		if strings.EqualFold(s.Name, "SubscriptionId") || strings.EqualFold(s.Name, "Identifier") {
-			sub.SubscriptionID = s.Value
-			break
-		}
-	}
-	// Fallback: Check ReferenceParameters specific field if not in Selectors (some implementations vary)
-
+	sub := resp.SubscriptionManager.subscription(resourceURI)
+	sub.EnumerationContext = resp.EnumerationContext
+	sub.Expires = resp.Expires
 	return sub, nil
 }
 
@@ -802,14 +795,22 @@ func xmlDuration(expires time.Duration) string {
 
 // Unsubscribe cancels a subscription.
 func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
-	if sub.Manager == nil {
+	if sub == nil || sub.Manager == nil {
 		return fmt.Errorf("missing subscription manager endpoint")
 	}
 
 	env := c.newRequest(ActionUnsubscribe).
-		WithTo(sub.Manager.Address). // Send to Manager Address
-		WithResourceURI(sub.Manager.ResourceURI).
+		WithTo(sub.Manager.Address).
 		WithMaxEnvelopeSize(512000)
+	if uri := strings.TrimSpace(sub.Manager.ResourceURI); uri != "" {
+		env.WithResourceURI(uri)
+	}
+	switch sub.IdentifierNamespace {
+	case NsEventing:
+		env.Header.EventIdentifier = sub.SubscriptionID
+	case NsWsman:
+		env.Header.WSManIdentifier = sub.SubscriptionID
+	}
 
 	// Add Selectors from Manager
 	for _, s := range sub.Manager.Selectors {
@@ -834,23 +835,47 @@ func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
 	return nil
 }
 
-// Pull retrieves items (events) from a subscription or enumeration.
+// PullOptions sets the server-side limits for one enumeration or event Pull.
+// The request context and HTTP timeout can end the request earlier.
+type PullOptions struct {
+	MaxElements      int           // Requested items per response. Zero selects 100.
+	MaxTime          time.Duration // Time to collect items. Zero selects 5 seconds.
+	OperationTimeout time.Duration // WSMan operation header. Zero selects 20 seconds.
+}
+
+// Validate checks the requested limits without changing them.
+func (o PullOptions) Validate() error {
+	if o.MaxElements < 0 || o.MaxTime < 0 || o.OperationTimeout < 0 {
+		return errors.New("WSMan Pull limits must be nonnegative")
+	}
+	return nil
+}
+
+// Pull retrieves items from a subscription or enumeration. Nonpositive
+// maxElements retains the historical default of 100.
 func (c *Client) Pull(ctx context.Context, resourceURI string, enumContext string, maxElements int) (*PullResponse, error) {
-	// If maxElements is 0, default to something reasonable
-	if maxElements <= 0 {
-		maxElements = 100
+	return c.PullWithOptions(ctx, resourceURI, enumContext, PullOptions{MaxElements: max(0, maxElements)})
+}
+
+// PullWithOptions retrieves one batch without changing the client's other requests.
+func (c *Client) PullWithOptions(ctx context.Context, resourceURI, enumContext string, opts PullOptions) (*PullResponse, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
 	}
 
 	env := c.newRequest(ActionPull).
 		WithResourceURI(resourceURI).
 		WithMaxEnvelopeSize(512000)
+	if opts.OperationTimeout > 0 {
+		env.WithOperationTimeout(xmlDuration(opts.OperationTimeout))
+	}
 
 	// Pull Body
 	body := Pull{
 		Wsen:               NsEnumeration,
 		EnumerationContext: enumContext,
-		MaxElements:        maxElements,
-		MaxTime:            "PT5S",
+		MaxElements:        cmp.Or(opts.MaxElements, 100),
+		MaxTime:            xmlDuration(cmp.Or(opts.MaxTime, 5*time.Second)),
 	}
 
 	bodyBytes, err := xml.Marshal(body)

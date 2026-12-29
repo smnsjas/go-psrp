@@ -471,6 +471,7 @@ the HTTP request deadline in `Config.Timeout`.
 | Config field | CLI option | Default and scope |
 | --- | --- | --- |
 | `RunspaceOpenTimeout` | `-open-timeout` | 1 minute for session setup |
+| `PipelineChannelCapacity` | `-channel-capacity` | 100 records per stream for new and recovered pipelines. Each pipeline allocates seven queues. Zero selects the default, and valid explicit sizes are 1 to 65,536. |
 | `PipelineChannelTimeout` | `-channel-timeout` | 5 seconds to deliver a record to a full stream before returning `ErrBufferFull` |
 | `WSManOptions.Locale`, `DataLocale` | `-locale`, `-data-locale` | Shell messages use `en-US`. Data formatting follows the message locale unless specified separately. |
 | `WSManOptions.OperationTimeout` | `-wsman-operation-timeout` | 60 seconds for requests such as Create, Command and Send |
@@ -486,15 +487,38 @@ fragments can still truncate a reply. When the broker terminates both version
 and token replies, enable `HvSocketOptions.RequireReplyTerminator`
 (`-hv-require-terminator`) and leave the idle setting at zero.
 
-For subscriptions, `client.SubscribeOptions` accepts `EventBuffer`
+### Event polling and delivery
+
+Use `client.SubscribeOptions.PullOptions` to tune the request sent to the
+server. The request limits are independent of the local event queue.
+
+| Field | CLI option | Default |
+| --- | --- | --- |
+| `PullOptions.MaxElements` | `-event-max-elements` | 100 items requested per response |
+| `PullOptions.MaxTime` | `-event-max-time` | 5 seconds for the server to gather items |
+| `PullOptions.OperationTimeout` | `-event-operation-timeout` | 20 seconds for the server to process a Pull |
+| `PullTimeout` | `-event-pull-timeout` | 45 seconds for the client to wait per Pull |
+
+Zero selects the default for each field. Leave time for the response between
+the server and client deadlines. Earlier HTTP, context and subscription
+deadlines still apply. The general WSMan operation timeout does not affect Pull.
+
+`client.SubscribeOptions` also accepts `EventBuffer`
 (`-event-buffer`, 100 XML batches), `ErrorBuffer` (`-event-error-buffer`,
-10 errors) and `PullTimeout` (`-event-pull-timeout`, 45 seconds per request).
+10 errors). A single queue slot holds a whole nonempty response batch.
 The default policy drops the incoming batch when the queue fills.
 `sub.DroppedBatches()` counts these drops even if the error queue is full.
-The CLI reports drops and exits with a failure status. Setting
+The CLI warns on overflow, keeps reading, then reports the total and exits
+with a failure status when the subscription ends. Setting
 `OverflowPolicy` to `client.EventOverflowBlock` (`-event-block`) pauses
 polling until space is available or the subscription ends. Server retention
 and subscription expiry still apply.
+
+Pass WQL as plain text. The client keeps quotes literal inside the filter
+and escapes XML markup. On unsubscribe, it uses the resource URI returned
+by the subscription manager, falling back to the original URI if omitted.
+It sends the manager's selectors and identifier to the existing HTTP endpoint.
+Check the error from `sub.Close()` even after receiving events.
 
 ### Proxy Configuration
 

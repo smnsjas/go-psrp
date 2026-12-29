@@ -38,6 +38,10 @@ type Header struct {
 	DataLocale       *DataLocale            `xml:"p:DataLocale,omitempty"`
 	SessionID        string                 `xml:"p:SessionId,omitempty"`
 
+	// Subscription manager reference headers, when supplied by the server.
+	EventIdentifier string `xml:"http://schemas.xmlsoap.org/ws/2004/08/eventing Identifier,omitempty"`
+	WSManIdentifier string `xml:"w:Identifier,omitempty"`
+
 	// Shell-specific headers
 	SelectorSet *SelectorSet `xml:"w:SelectorSet,omitempty"`
 	OptionSet   *OptionSet   `xml:"w:OptionSet,omitempty"`

@@ -65,6 +65,22 @@ func TestFinishRestoredSession(t *testing.T) {
 	}
 }
 
+func TestReadSubscriptionContinuesAfterOverflow(t *testing.T) {
+	events := make(chan []byte, 1)
+	errs := make(chan error)
+	go func() {
+		errs <- client.ErrEventBufferFull
+		close(errs)
+		events <- []byte("next batch")
+		close(events)
+	}()
+	var got string
+	err := readSubscription(events, errs, func(batch []byte) { got = string(batch) })
+	if err != nil || got != "next batch" {
+		t.Fatalf("after overflow received %q, err = %v", got, err)
+	}
+}
+
 func TestReadSubscriptionReportsTerminalError(t *testing.T) {
 	events := make(chan []byte)
 	errs := make(chan error, 1)

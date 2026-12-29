@@ -21,6 +21,7 @@ func (o *options) clientConfig(pass, detectedCache string) client.Config {
 	cfg.Timeout = o.timeout
 	cfg.RunspaceOpenTimeout = o.openTimeout
 	cfg.PipelineChannelTimeout = o.channelTimeout
+	cfg.PipelineChannelCapacity = o.channelCapacity
 	cfg.WSManOptions = o.wsmanOptions
 	cfg.HvSocketOptions = o.hvOptions
 	cfg.KeepAliveInterval = o.keepAlive
