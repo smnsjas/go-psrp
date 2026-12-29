@@ -1,0 +1,36 @@
+name: Privacy
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    name: Check publication privacy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check history and pull request text
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          checker=scripts/check_privacy.py
+          if [[ -n "$BASE_SHA" ]] && git cat-file -e "$BASE_SHA:$checker" 2>/dev/null; then
+            git show "$BASE_SHA:$checker" > "$RUNNER_TEMP/privacy.py"
+            checker="$RUNNER_TEMP/privacy.py"
+          fi
+          python3 -I -B "$checker"
+      - name: Test the public rules
+        run: python3 -I -B scripts/test_privacy.py
