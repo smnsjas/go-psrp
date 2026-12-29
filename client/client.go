@@ -259,6 +259,14 @@ type Config struct {
 	// If 0, keepalive is disabled.
 	KeepAliveInterval time.Duration
 
+	// KeepAliveTimeout bounds one PowerShell Direct query, including its write
+	// and the matching reply. Zero selects 10 seconds.
+	KeepAliveTimeout time.Duration
+
+	// KeepAliveFailureLimit is the number of consecutive failed probes before
+	// retiring a PowerShell Direct session. Zero selects three.
+	KeepAliveFailureLimit int
+
 	// IdleTimeout specifies the WSMan shell idle timeout as an ISO8601 duration string (e.g., "PT1H").
 	// If empty, defaults to "PT30M" (30 minutes).
 	// Only applies to WSMan transport.
@@ -441,8 +449,8 @@ type Client struct {
 	slogLogger *slog.Logger
 
 	// Keepalive management
-	keepAliveDone chan struct{}
-	keepAliveWg   sync.WaitGroup
+	keepAliveCancel context.CancelFunc
+	keepAliveWg     sync.WaitGroup
 
 	// Automatic reconnection
 	reconnectMgr *reconnectManager
@@ -722,83 +730,6 @@ func (c *Client) RunspaceUtilization() (available, total int) {
 
 	available, total = pool.RunspaceUtilization()
 	return available, total
-}
-
-// startKeepaliveLocked starts the keepalive goroutine (caller must hold c.mu).
-func (c *Client) startKeepaliveLocked() {
-	interval := c.config.KeepAliveInterval
-	if interval <= 0 {
-		return
-	}
-
-	if c.keepAliveDone != nil {
-		return // Already running
-	}
-
-	c.keepAliveDone = make(chan struct{})
-	c.keepAliveWg.Add(1)
-
-	go c.keepaliveLoop(interval)
-}
-
-// stopKeepalive stops the keepalive goroutine.
-func (c *Client) stopKeepalive() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.keepAliveDone != nil {
-		close(c.keepAliveDone)
-		c.keepAliveDone = nil
-	}
-}
-
-// stopKeepaliveAndWait stops the keepalive goroutine and waits for it to exit.
-func (c *Client) stopKeepaliveAndWait() {
-	c.stopKeepalive()
-	c.keepAliveWg.Wait()
-}
-
-// keepaliveLoop sends periodic GET_AVAILABLE_RUNSPACES messages.
-func (c *Client) keepaliveLoop(interval time.Duration) {
-	defer c.keepAliveWg.Done()
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		// handle stop signal
-		c.mu.Lock()
-		doneCh := c.keepAliveDone
-		pool := c.psrpPool
-
-		c.mu.Unlock()
-
-		if doneCh == nil {
-			return
-		}
-
-		select {
-		case <-doneCh:
-			return
-		case <-ticker.C:
-			// Send Keepalive
-			if pool == nil {
-				continue
-			}
-
-			// We need a context for the send
-			// We use a short timeout so we don't block forever
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-
-			// Send Keepalive (GET_AVAILABLE_RUNSPACES)
-			// This maintains the session and ensures connectivity.
-			c.logf("Sending Keepalive (GET_AVAILABLE_RUNSPACES)")
-			if err := pool.SendGetAvailableRunspaces(ctx); err != nil {
-				c.logWarn("Keepalive failed (%T)", err)
-			}
-			cancel()
-		}
-	}
 }
 
 // Result represents the result of a PowerShell command execution.
