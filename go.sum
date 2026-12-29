@@ -4,10 +4,10 @@ github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyU
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e h1:4dAU9FXIyQktpoUAgOJK3OTFc/xug0PCXYCqU0FgDKI=
 github.com/alexbrainman/sspi v0.0.0-20250919150558-7d374ff0d59e/go.mod h1:cEWa1LVoE5KvSD9ONXsZrj0z6KqySlCCNKHlLzbqAt4=
-github.com/go-crypt/x v0.4.17 h1:SK642R97T/DyDRvm8FGu5Cr2z3rH5/mV+Axc7ve2PL0=
-github.com/go-crypt/x v0.4.17/go.mod h1:RtDB/Rvuknl8d0IvBtbRgi7UPQ+kt9mWLyIUNOBiep4=
-github.com/go-krb5/krb5 v0.1.1-0.20261218194813-94d81ea43056 h1:kzdXRsl8Bk35BEw6oCBe5//yvw34t9Kzp/+sZER4hq0=
-github.com/go-krb5/krb5 v0.1.1-0.20261218194813-94d81ea43056/go.mod h1:F+RMlgWJyOXqnx34UPTgK0fi9FxdgVjlNDA8dMKinik=
+github.com/go-crypt/x v0.5.0 h1:JlP9sOItUrA8bCL5TdAmAciIwErU5Fl0QPAZY1S8V5c=
+github.com/go-crypt/x v0.5.0/go.mod h1:h7j7uue72evFJhaq8DR5vFxyV2/h25Q5ye1f2bv45Ls=
+github.com/go-krb5/krb5 v0.1.1-0.20261229035553-41926696f055 h1:vNnlswC80U2h4mtah+RPMQFmXtA516VxhdfGMYGdDt0=
+github.com/go-krb5/krb5 v0.1.1-0.20261229035553-41926696f055/go.mod h1:tn9jQm91UmmYoVyz12YuGHvilBUqU7R063Z7Kw/7Tv4=
 github.com/go-krb5/x v0.4.1 h1:MdCuNaIGWzf+jLzVhvPrenMKtUYA8BPDELsCr1hWn+A=
 github.com/go-krb5/x v0.4.1/go.mod h1:FDWh8jSHbqPtpxRdCZ+o1azQYt/LHS2vlHQLBRBL124=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=

@@ -63,7 +63,7 @@
       "version": "v0.0.0-20250919150558-7d374ff0d59e"
     },
     {
-      "bom-ref": "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module",
+      "bom-ref": "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module",
       "externalReferences": [
         {
           "type": "vcs",
@@ -73,17 +73,17 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "48aeb8d91f7b4ff0f20d1be6f051aee42af6cf7ac7e7f995f80c5ceef7b63cbd"
+          "content": "2653fdb0e22d52b03c6c22f94dd02601c888c04ad4e4597440f0196354bc5797"
         }
       ],
       "name": "github.com/go-crypt/x",
-      "purl": "pkg:golang/github.com/go-crypt/x@v0.4.17?goarch=amd64&goos=windows&type=module",
+      "purl": "pkg:golang/github.com/go-crypt/x@v0.5.0?goarch=amd64&goos=windows&type=module",
       "scope": "required",
       "type": "library",
-      "version": "v0.4.17"
+      "version": "v0.5.0"
     },
     {
-      "bom-ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module",
+      "bom-ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
       "externalReferences": [
         {
           "type": "vcs",
@@ -93,14 +93,14 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "93375746c97c064df9044c3aa0205ee7fff2bf0df8b7d2b3a7ffac64447886ad"
+          "content": "bcd9e5b300bcd14da1e26b5a87e44f3101665ed039d7a57185d7c631819d0edd"
         }
       ],
       "name": "github.com/go-krb5/krb5",
-      "purl": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?goarch=amd64&goos=windows&type=module",
+      "purl": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?goarch=amd64&goos=windows&type=module",
       "scope": "required",
       "type": "library",
-      "version": "v0.1.1-0.20261218194813-94d81ea43056"
+      "version": "v0.1.1-0.20261229035553-41926696f055"
     },
     {
       "bom-ref": "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
@@ -231,7 +231,7 @@
         "pkg:golang/github.com/Azure/go-ntlmssp@v0.1.1?type=module",
         "pkg:golang/github.com/Microsoft/go-winio@v0.6.4?type=module",
         "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?type=module",
-        "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module",
+        "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
         "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
         "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
         "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
@@ -256,16 +256,16 @@
       "dependsOn": [
         "pkg:golang/golang.org/x/sys@v0.51.0?type=module"
       ],
-      "ref": "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module"
+      "ref": "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module"
     },
     {
       "dependsOn": [
-        "pkg:golang/github.com/go-crypt/x@v0.4.17?type=module",
+        "pkg:golang/github.com/go-crypt/x@v0.5.0?type=module",
         "pkg:golang/github.com/go-krb5/x@v0.4.1?type=module",
         "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
         "pkg:golang/golang.org/x/crypto@v0.62.0?type=module"
       ],
-      "ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261218194813-94d81ea43056?type=module"
+      "ref": "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module"
     },
     {
       "dependsOn": [

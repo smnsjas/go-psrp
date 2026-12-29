@@ -138,6 +138,10 @@ func (p *PureKerberosProvider) Step(ctx context.Context, inputToken []byte) ([]b
 
 	p.isHTTPS, _ = ctx.Value(ContextKeyIsHTTPS).(bool)
 	options := []spnego.KRB5TokenOption{spnego.MutualAuthentication()}
+	if !p.isHTTPS {
+		// WinRM over HTTP uses ordered Kerberos Wrap tokens in both directions.
+		options = append(options, spnego.SequenceDetection())
+	}
 	if binding, ok := ctx.Value(tlsChannelBindingKey).(*gssapi.ChannelBinding); ok {
 		options = append(options, spnego.ChannelBinding(binding))
 	}

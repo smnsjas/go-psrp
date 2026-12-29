@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -68,6 +69,50 @@ func newKerberosTestPair(t *testing.T) (*PureKerberosProvider, *spnego.SPNEGO) {
 	provider := &PureKerberosProvider{client: cl, targetSPN: target}
 	t.Cleanup(func() { _ = provider.Close() })
 	return provider, spnego.SPNEGOService(kt, service.AssertAcceptorSubkey(true))
+}
+
+func TestWinRMProtectionRequest(t *testing.T) {
+	const common = gssapi.ContextFlagMutual | gssapi.ContextFlagInteg | gssapi.ContextFlagConf
+	for _, tc := range []struct {
+		scheme string
+		want   uint32
+	}{
+		{schemeHTTP, common | gssapi.ContextFlagReplay | gssapi.ContextFlagSequence},
+		{schemeHTTPS, common},
+	} {
+		t.Run(tc.scheme, func(t *testing.T) {
+			provider, _ := newKerberosTestPair(t)
+			ctx := context.WithValue(t.Context(), ContextKeyIsHTTPS, tc.scheme == schemeHTTPS)
+			request, _, err := provider.Step(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Inspect the flags sent to WinRM using the fixture's cached service ticket.
+			var token spnego.SPNEGOToken
+			if err := token.Unmarshal(request); err != nil {
+				t.Fatal(err)
+			}
+			var mech spnego.KRB5Token
+			if err := mech.Unmarshal(token.NegTokenInit.MechTokenBytes); err != nil {
+				t.Fatal(err)
+			}
+			_, key, err := provider.client.GetServiceTicket(provider.targetSPN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mech.APReq.DecryptAuthenticator(key); err != nil {
+				t.Fatal(err)
+			}
+			var checksum gssapi.AuthenticatorChecksum
+			if err := checksum.Unmarshal(mech.APReq.Authenticator.Cksum.Checksum); err != nil {
+				t.Fatal(err)
+			}
+			if checksum.Flags != tc.want {
+				t.Errorf("authenticator flags = %#x, want %#x", checksum.Flags, tc.want)
+			}
+		})
+	}
 }
 
 func TestPureKerberosWinRMExchange(t *testing.T) {
