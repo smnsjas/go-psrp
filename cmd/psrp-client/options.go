@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/client"
+	"github.com/smnsjas/go-psrp/hvsock"
+	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/auth"
 )
 
@@ -25,6 +27,10 @@ type options struct {
 	port                                int
 	insecure                            bool
 	timeout                             time.Duration
+	openTimeout                         time.Duration
+	channelTimeout                      time.Duration
+	wsmanOptions                        wsman.RequestOptions
+	hvOptions                           hvsock.Options
 	useNTLM                             bool
 	useKerberos                         bool
 	realm                               string
@@ -34,6 +40,8 @@ type options struct {
 	useHvSocket                         bool
 	vmID                                string
 	subscribe                           string
+	subscription                        client.SubscribeOptions
+	blockOnOverflow                     bool
 	domain                              string
 	doDisconnect                        bool
 	reconnectShellID                    string
@@ -87,7 +95,13 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.BoolVar(&o.useTLS, "tls", true, "Use certificate-verified HTTPS by default (port 5986)")
 	flags.IntVar(&o.port, "port", 0, "WinRM port (default: 5985 for HTTP, 5986 for HTTPS)")
 	flags.BoolVar(&o.insecure, "insecure", false, "Skip TLS certificate verification")
-	flags.DurationVar(&o.timeout, "timeout", 120*time.Second, "Operation timeout")
+	flags.DurationVar(&o.timeout, "timeout", 120*time.Second, "Operation timeout including connection setup")
+	flags.DurationVar(&o.openTimeout, "open-timeout", time.Minute, "Maximum time to open the runspace")
+	flags.DurationVar(&o.channelTimeout, "channel-timeout", 0, "Wait for space in a full pipeline output channel (default 5s)")
+	flags.StringVar(&o.wsmanOptions.Locale, "locale", "", "WSMan message language tag (default en-US)")
+	flags.StringVar(&o.wsmanOptions.DataLocale, "data-locale", "", "WSMan data formatting language tag (defaults to -locale)")
+	flags.DurationVar(&o.wsmanOptions.OperationTimeout, "wsman-operation-timeout", 0, "WSMan server operation budget (default 60s)")
+	flags.DurationVar(&o.wsmanOptions.ReceiveTimeout, "wsman-receive-timeout", 0, "Time for one WSMan Receive poll (default 1s)")
 	flags.BoolVar(&o.useNTLM, "ntlm", false, "Use NTLM authentication")
 	flags.BoolVar(&o.useKerberos, "kerberos", false, "Use Kerberos authentication")
 	flags.StringVar(&o.realm, "realm", "", "Kerberos realm (e.g., EXAMPLE.COM)")
@@ -97,10 +111,19 @@ func (o *options) register(flags *flag.FlagSet) {
 
 	// HvSocket (PowerShell Direct) flags
 	flags.BoolVar(&o.useHvSocket, "hvsocket", false, "Use Hyper-V Socket (PowerShell Direct) transport")
+	flags.DurationVar(&o.hvOptions.AuthTimeout, "hv-auth-timeout", 0, "PowerShell Direct timeout per authentication stage (default 10s)")
+	flags.DurationVar(&o.hvOptions.ReplyIdleTimeout, "hv-reply-idle-timeout", 0, "Gap allowed in unterminated broker replies (default 250ms)")
+	flags.BoolVar(&o.hvOptions.RequireReplyTerminator, "hv-require-terminator", false, "Require NUL-terminated broker replies")
+	flags.DurationVar(&o.hvOptions.ReadIdleTimeout, "hv-read-idle-timeout", 0, "PowerShell Direct raw read timeout (default disabled)")
+	flags.DurationVar(&o.hvOptions.WriteTimeout, "hv-write-timeout", 0, "PowerShell Direct packet write timeout (default 30s)")
 	flags.StringVar(&o.vmID, "vmid", "", "VM GUID for HvSocket connection")
 	flags.StringVar(&o.configName, "configname", "", "PowerShell configuration name (e.g. Microsoft.Exchange)")
 
 	flags.StringVar(&o.subscribe, "subscribe", "", "WQL query to subscribe to (e.g. 'SELECT * FROM Win32_ProcessStartTrace')")
+	flags.IntVar(&o.subscription.EventBuffer, "event-buffer", 0, "Queued XML batches per subscription (default 100)")
+	flags.IntVar(&o.subscription.ErrorBuffer, "event-error-buffer", 0, "Queued subscription errors (default 10)")
+	flags.DurationVar(&o.subscription.PullTimeout, "event-pull-timeout", 0, "Client deadline per event poll (default 45s)")
+	flags.BoolVar(&o.blockOnOverflow, "event-block", false, "Pause polling when the event buffer fills instead of dropping new batches")
 	flags.StringVar(&o.domain, "domain", ".", "Domain for HvSocket auth (use '.' for local accounts)")
 
 	// Session persistence flags
@@ -156,7 +179,7 @@ func (o *options) register(flags *flag.FlagSet) {
 
 func (o *options) validate() int {
 	for _, check := range []func() int{
-		o.validateRetry, o.validateConnection, o.validateSession, o.validateInputs,
+		o.validateRetry, o.validateTransportOptions, o.validateSubscription, o.validateConnection, o.validateSession, o.validateInputs,
 		o.validateCommands, o.validateAsync, o.validateModes, o.validateTransfer,
 	} {
 		if status := check(); status != 0 {
@@ -164,6 +187,41 @@ func (o *options) validate() int {
 		}
 	}
 	return 0
+}
+
+func (o *options) validateSubscription() int {
+	if o.blockOnOverflow {
+		o.subscription.OverflowPolicy = client.EventOverflowBlock
+	}
+	if o.subscribe == "" && o.subscription != (client.SubscribeOptions{}) {
+		fmt.Fprintln(os.Stderr, "Event delivery options require -subscribe")
+		return 2
+	}
+	if err := o.subscription.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	return 0
+}
+
+func (o *options) validateTransportOptions() int {
+	switch {
+	case o.openTimeout < 0 || o.channelTimeout < 0:
+		fmt.Fprintln(os.Stderr, "Open and channel timeouts must be nonnegative")
+	case !o.useHvSocket && o.hvOptions != (hvsock.Options{}):
+		fmt.Fprintln(os.Stderr, "PowerShell Direct options require -hvsocket")
+	case o.useHvSocket && o.wsmanOptions != (wsman.RequestOptions{}):
+		fmt.Fprintln(os.Stderr, "WSMan locale and timeout options cannot be used with -hvsocket")
+	default:
+		for _, err := range []error{o.hvOptions.Validate(), o.wsmanOptions.Validate()} {
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+		}
+		return 0
+	}
+	return 2
 }
 
 func (o *options) validateRetry() int {

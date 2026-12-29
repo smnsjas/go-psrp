@@ -195,7 +195,7 @@ func (o *options) testConcurrentCommands(ctx context.Context, psrp *client.Clien
 func (o *options) subscribeEvents(ctx context.Context, psrp *client.Client) (status int) {
 	fmt.Println("Subscribing to events...")
 
-	sub, err := psrp.Subscribe(ctx, o.subscribe)
+	sub, err := psrp.Subscribe(ctx, o.subscribe, o.subscription)
 	if err != nil {
 		fmt.Printf("Error subscribing: %v\n", err)
 		return 1
@@ -203,6 +203,10 @@ func (o *options) subscribeEvents(ctx context.Context, psrp *client.Client) (sta
 	defer func() {
 		if err := sub.Close(); err != nil {
 			printExecutionError("Close event subscription", err)
+			status = 1
+		}
+		if dropped := sub.DroppedBatches(); dropped != 0 {
+			fmt.Fprintf(os.Stderr, "Dropped %d event batches because the delivery queue was full.\n", dropped)
 			status = 1
 		}
 	}()

@@ -31,3 +31,8 @@ func DialService(_ context.Context, _, _ uuid.UUID) (net.Conn, error) {
 func ConnectAndAuthenticate(_ context.Context, _ uuid.UUID, _, _, _, _ string) (net.Conn, error) {
 	return nil, ErrNotSupported
 }
+
+// ConnectAndAuthenticateWithOptions is a stub for non-Windows platforms.
+func ConnectAndAuthenticateWithOptions(_ context.Context, _ uuid.UUID, _, _, _, _ string, _ Options) (net.Conn, error) {
+	return nil, ErrNotSupported
+}

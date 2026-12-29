@@ -33,9 +33,7 @@ const (
 	requestConfig  = "CONF"
 	tokenPrefix    = "TOKEN "
 
-	defaultAuthTimeout  = 10 * time.Second
 	maxTokenResponseLen = 16 * 1024
-	variableReplyIdle   = 50 * time.Millisecond
 )
 
 // Verbose enables metadata-only broker diagnostics.
@@ -48,15 +46,16 @@ func debugf(format string, args ...any) {
 }
 
 type authExchange struct {
-	conn     net.Conn
-	deadline time.Time
+	conn      net.Conn
+	deadline  time.Time
+	replyIdle time.Duration
 }
 
-func runAuthExchange(ctx context.Context, conn net.Conn, exchange func(authExchange) error) error {
+func runAuthExchange(ctx context.Context, conn net.Conn, opts Options, exchange func(authExchange) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(defaultAuthTimeout)
+	deadline := time.Now().Add(opts.authTimeout())
 	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
 		deadline = callerDeadline
 	}
@@ -65,7 +64,7 @@ func runAuthExchange(ctx context.Context, conn net.Conn, exchange func(authExcha
 	}
 	// Each socket belongs to this stage until the handshake succeeds.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	err := exchange(authExchange{conn: conn, deadline: deadline})
+	err := exchange(authExchange{conn: conn, deadline: deadline, replyIdle: opts.replyIdleTimeout()})
 	stop()
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -81,9 +80,9 @@ func runAuthExchange(ctx context.Context, conn net.Conn, exchange func(authExcha
 	return err
 }
 
-func authenticateBrokerContext(ctx context.Context, conn net.Conn, domain, user, pass, configName string) (string, error) {
+func authenticateBrokerContext(ctx context.Context, conn net.Conn, domain, user, pass, configName string, opts Options) (string, error) {
 	var token string
-	err := runAuthExchange(ctx, conn, func(exchange authExchange) error {
+	err := runAuthExchange(ctx, conn, opts, func(exchange authExchange) error {
 		var err error
 		token, err = exchange.broker(domain, user, pass, configName)
 		return err
@@ -91,8 +90,8 @@ func authenticateBrokerContext(ctx context.Context, conn net.Conn, domain, user,
 	return token, err
 }
 
-func authenticateTokenContext(ctx context.Context, conn net.Conn, token string) error {
-	return runAuthExchange(ctx, conn, func(exchange authExchange) error {
+func authenticateTokenContext(ctx context.Context, conn net.Conn, token string, opts Options) error {
+	return runAuthExchange(ctx, conn, opts, func(exchange authExchange) error {
 		if err := exchange.negotiate(); err != nil {
 			return err
 		}
@@ -103,7 +102,16 @@ func authenticateTokenContext(ctx context.Context, conn net.Conn, token string) 
 // Authenticate performs the broker stage on a caller-supplied connection.
 // Use ConnectAndAuthenticate to connect through both stages to PowerShell.
 func Authenticate(conn net.Conn, domain, user, pass, configName string) error {
-	_, err := authenticateBrokerContext(context.Background(), conn, domain, user, pass, configName)
+	return AuthenticateContext(context.Background(), conn, domain, user, pass, configName, Options{})
+}
+
+// AuthenticateContext runs the broker stage with the supplied authentication
+// options. Canceling ctx during the exchange closes conn.
+func AuthenticateContext(ctx context.Context, conn net.Conn, domain, user, pass, configName string, opts Options) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	_, err := authenticateBrokerContext(ctx, conn, domain, user, pass, configName, opts)
 	return err
 }
 
@@ -224,9 +232,8 @@ func (a authExchange) readStatus() (string, error) {
 }
 
 // PowerShell Direct sends version and token replies with no length field.
-// Null-terminated replies can finish immediately. For older unterminated
-// replies, bounded read inactivity marks the end of the response. This cannot
-// distinguish a complete token from one that stalls longer than the interval.
+// A NUL ends the reply immediately. Only a separate, earlier idle deadline
+// can complete a legacy reply. The authentication deadline is always an error.
 func (a authExchange) readVariable(maxBytes int) (value string, err error) {
 	defer func() {
 		if restore := a.conn.SetReadDeadline(a.deadline); restore != nil && !errors.Is(restore, io.ErrClosedPipe) && !errors.Is(restore, net.ErrClosed) {
@@ -235,17 +242,14 @@ func (a authExchange) readVariable(maxBytes int) (value string, err error) {
 	}()
 	buffer := make([]byte, maxBytes+1)
 	var used int
-	for used < len(buffer) {
+	var idleDeadline time.Time
+	for {
 		n, err := a.conn.Read(buffer[used:])
-		if n > 0 {
-			used += n
-			if end := bytes.IndexByte(buffer[:used], 0); end >= 0 && end <= maxBytes {
-				return string(buffer[:end]), nil
-			}
+		if end := bytes.IndexByte(buffer[used:used+n], 0); end >= 0 {
+			return string(buffer[:used+end]), nil
 		}
 		if err != nil {
-			var timeout net.Error
-			if used > 0 && used <= maxBytes && errors.As(err, &timeout) && timeout.Timeout() {
+			if n == 0 && a.legacyReplyComplete(idleDeadline, err) {
 				return string(buffer[:used]), nil
 			}
 			return "", err
@@ -253,11 +257,23 @@ func (a authExchange) readVariable(maxBytes int) (value string, err error) {
 		if n == 0 {
 			return "", io.ErrNoProgress
 		}
-		if err := a.conn.SetReadDeadline(minTime(a.deadline, time.Now().Add(variableReplyIdle))); err != nil {
-			return "", err
+		used += n
+		if used > maxBytes {
+			return "", fmt.Errorf("broker response exceeds %d bytes", maxBytes)
+		}
+		if a.replyIdle > 0 {
+			idleDeadline = time.Now().Add(a.replyIdle)
+			if err := a.conn.SetReadDeadline(minTime(a.deadline, idleDeadline)); err != nil {
+				return "", err
+			}
 		}
 	}
-	return "", fmt.Errorf("broker response exceeds %d bytes", maxBytes)
+}
+
+func (a authExchange) legacyReplyComplete(idleDeadline time.Time, err error) bool {
+	now := time.Now()
+	return !idleDeadline.IsZero() && !now.Before(idleDeadline) && now.Before(a.deadline) &&
+		errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 func minTime(a, b time.Time) time.Time {

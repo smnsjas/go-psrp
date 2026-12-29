@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/hvsock"
 	"github.com/smnsjas/go-psrp/powershell"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/transport"
@@ -183,8 +184,13 @@ type Config struct {
 	// WARNING: Only use for testing.
 	InsecureSkipVerify bool
 
-	// Timeout is the operation timeout.
+	// Timeout bounds individual HTTP requests and waits for an available
+	// runspace. Use a context deadline to bound an entire command.
 	Timeout time.Duration
+
+	// PipelineChannelTimeout bounds delivery to a full output stream.
+	// Zero keeps the core default (five seconds). Drain all streams promptly.
+	PipelineChannelTimeout time.Duration
 
 	// AuthType specifies the authentication type (Basic, NTLM, or Kerberos).
 	AuthType AuthType
@@ -214,6 +220,12 @@ type Config struct {
 
 	// Transport specifies the transport mechanism (WSMan or HvSocket).
 	Transport TransportType
+
+	// WSManOptions controls SOAP request timeouts and language tags.
+	WSManOptions wsman.RequestOptions
+
+	// HvSocketOptions controls PowerShell Direct authentication and socket I/O.
+	HvSocketOptions hvsock.Options
 
 	// VMID is the Hyper-V VM GUID (Required for TransportHvSocket).
 	VMID string

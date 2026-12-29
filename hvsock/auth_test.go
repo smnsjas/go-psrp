@@ -9,8 +9,10 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -25,6 +27,142 @@ const (
 type brokerReply struct {
 	name, password, config, credentialStatus string
 	wantError                                string
+}
+
+func TestVariableReplyDelayedFragment(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix string
+		delay        time.Duration
+		opts         Options
+	}{
+		{"version", versionPrefix + "1", 80 * time.Millisecond, Options{}},
+		{"token", tokenPrefix + "first", 80 * time.Millisecond, Options{}},
+		{"extended idle", tokenPrefix + "first", time.Second, Options{ReplyIdleTimeout: 2 * time.Second}},
+		{"strict mode waits for terminator", tokenPrefix + "first", time.Second, Options{RequireReplyTerminator: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := authPipe(t)
+				done := serveAuth(server, func() error {
+					if err := fixtureWrite(server, tc.prefix); err != nil {
+						return err
+					}
+					time.Sleep(tc.delay)
+					return fixtureWrite(server, "2\x00")
+				})
+				start := time.Now()
+				err := runAuthExchange(t.Context(), client, tc.opts, func(exchange authExchange) error {
+					reply, err := exchange.readVariable(16)
+					if err == nil && reply != tc.prefix+"2" {
+						t.Errorf("incomplete reply %q", reply)
+					}
+					return err
+				})
+				if err := errors.Join(err, <-done); err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(start); elapsed != tc.delay {
+					t.Fatalf("terminated reply took %v, want %v", elapsed, tc.delay)
+				}
+			})
+		})
+	}
+}
+
+func TestVariableReplyWithoutTerminator(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		opts         Options
+		caller, want time.Duration
+		legacy       bool
+	}{
+		{"default idle", Options{}, time.Minute, 250 * time.Millisecond, true},
+		{"configured idle", Options{ReplyIdleTimeout: time.Second}, time.Minute, time.Second, true},
+		{"strict mode rejects missing terminator", Options{RequireReplyTerminator: true}, time.Minute, 10 * time.Second, false},
+		{"auth deadline", Options{AuthTimeout: 100 * time.Millisecond}, time.Minute, 100 * time.Millisecond, false},
+		{"caller deadline", Options{}, 100 * time.Millisecond, 100 * time.Millisecond, false},
+		{"equal deadlines", Options{AuthTimeout: time.Second, ReplyIdleTimeout: time.Second}, time.Minute, time.Second, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := authPipe(t)
+				done := make(chan error, 1)
+				go func() { done <- fixtureWrite(server, clientVersion) }()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
+				defer cancel()
+				start := time.Now()
+				var reply string
+				err := runAuthExchange(ctx, client, tc.opts, func(exchange authExchange) error {
+					var err error
+					reply, err = exchange.readVariable(16)
+					return err
+				})
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				if elapsed := time.Since(start); elapsed != tc.want {
+					t.Fatalf("read waited %v, want %v", elapsed, tc.want)
+				}
+				if tc.legacy {
+					if err != nil || reply != clientVersion {
+						t.Fatalf("expected legacy version, got %q, %v", reply, err)
+					}
+				} else if reply != "" || (!errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded)) {
+					t.Fatalf("expected timeout without a reply, got %q, %v", reply, err)
+				}
+			})
+		})
+	}
+}
+
+func TestVariableReplySizeLimit(t *testing.T) {
+	for _, suffix := range []string{"\x00", "x"} {
+		client, server := authPipe(t)
+		payload := strings.Repeat("a", maxTokenResponseLen)
+		done := serveAuth(server, func() error { return fixtureWrite(server, payload+suffix) })
+		err := runAuthExchange(t.Context(), client, Options{}, func(exchange authExchange) error {
+			reply, err := exchange.readVariable(maxTokenResponseLen)
+			if suffix == "\x00" && reply != payload {
+				t.Errorf("received %d bytes at size limit", len(reply))
+			}
+			return err
+		})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if suffix == "\x00" && err != nil {
+			t.Fatal(err)
+		}
+		if suffix == "x" && (err == nil || !strings.Contains(err.Error(), "exceeds")) {
+			t.Fatalf("oversized reply returned %v", err)
+		}
+	}
+}
+
+func TestAuthTimeoutBoundsStatusRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, _ := authPipe(t)
+		start := time.Now()
+		opts := Options{AuthTimeout: time.Minute}
+		err := runAuthExchange(t.Context(), client, opts, func(exchange authExchange) error {
+			_, err := exchange.readStatus()
+			return err
+		})
+		if elapsed := time.Since(start); !errors.Is(err, os.ErrDeadlineExceeded) || elapsed != opts.AuthTimeout {
+			t.Fatalf("status read returned %v after %v", err, elapsed)
+		}
+	})
+}
+
+func TestOptionsValidate(t *testing.T) {
+	for _, opts := range []Options{
+		{AuthTimeout: -1}, {ReplyIdleTimeout: -1}, {ReadIdleTimeout: -1}, {WriteTimeout: -1},
+		{RequireReplyTerminator: true, ReplyIdleTimeout: time.Second},
+	} {
+		if err := opts.Validate(); err == nil {
+			t.Errorf("accepted invalid options %+v", opts)
+		}
+	}
 }
 
 func TestBrokerExchangeWithSplitReplies(t *testing.T) {
@@ -48,7 +186,7 @@ func TestBrokerExchangeWithSplitReplies(t *testing.T) {
 				Verbose = previous
 				log.SetOutput(output)
 			})
-			gotToken, err := authenticateBrokerContext(t.Context(), client, brokerDomain, brokerUser, tt.password, tt.config)
+			gotToken, err := authenticateBrokerContext(t.Context(), client, brokerDomain, brokerUser, tt.password, tt.config, Options{})
 			if tt.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantError) {
 					t.Fatalf("unexpected authentication result: %v", err)
@@ -114,7 +252,7 @@ func TestServerAuthenticationPreservesCoalescedPSRP(t *testing.T) {
 		}
 		return fixtureWrite(server, "PA", "SS"+payload)
 	})
-	if err := authenticateTokenContext(t.Context(), client, token); err != nil {
+	if err := authenticateTokenContext(t.Context(), client, token, Options{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := expectBytes(client, []byte(payload)); err != nil {
@@ -134,7 +272,7 @@ func TestBrokerAuthenticationCancellation(t *testing.T) {
 		cancel()
 		return err
 	})
-	if _, err := authenticateBrokerContext(ctx, client, "domain", "user", "", ""); !errors.Is(err, context.Canceled) {
+	if err := AuthenticateContext(ctx, client, "domain", "user", "", "", Options{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("broker handshake returned %v", err)
 	}
 	if err := <-serverDone; err != nil {

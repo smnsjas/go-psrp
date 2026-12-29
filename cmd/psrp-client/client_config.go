@@ -19,6 +19,10 @@ func (o *options) clientConfig(pass, detectedCache string) client.Config {
 	cfg.UseTLS = o.useTLS
 	cfg.InsecureSkipVerify = o.insecure
 	cfg.Timeout = o.timeout
+	cfg.RunspaceOpenTimeout = o.openTimeout
+	cfg.PipelineChannelTimeout = o.channelTimeout
+	cfg.WSManOptions = o.wsmanOptions
+	cfg.HvSocketOptions = o.hvOptions
 	cfg.KeepAliveInterval = o.keepAlive
 	cfg.IdleTimeout = o.idleTimeout
 	cfg.EnableCBT = o.enableCBT

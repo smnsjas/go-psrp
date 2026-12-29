@@ -12,18 +12,30 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/hvsock"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/outofproc"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 )
 
+func TestHvBackendSetOptions(t *testing.T) {
+	backend := NewHvSocketBackend(uuid.Nil, "", "", "", "", uuid.Nil)
+	if err := backend.SetOptions(hvsock.Options{AuthTimeout: -1}); err == nil {
+		t.Fatal("backend accepted a negative authentication timeout")
+	}
+	if err := backend.SetOptions(hvsock.Options{RequireReplyTerminator: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHvAdapterBackpressureWithoutClientDataAck(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = server.Close() })
-	adapter := newHvOutOfProcAdapter(client, time.Second, 8)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: time.Second}, 8)
 	t.Cleanup(func() { _ = adapter.Close() })
 	peer := outofproc.NewTransportFromReadWriter(server)
 	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
@@ -69,7 +81,7 @@ func TestHvAdapterBackpressureWithoutClientDataAck(t *testing.T) {
 func TestHvAdapterCloseInterruptsSocketRead(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
-	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
 	readDone := make(chan error, 1)
 	go func() {
 		_, err := adapter.Read(make([]byte, 1))
@@ -98,7 +110,7 @@ func TestHvAdapterCloseInterruptsSocketRead(t *testing.T) {
 func TestHvAdapterReadContextCancelsDuringHandshake(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
-	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
 	defer func() { _ = adapter.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	result := make(chan error, 1)
@@ -114,6 +126,70 @@ func TestHvAdapterReadContextCancelsDuringHandshake(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("handshake read did not cancel")
+	}
+}
+
+func TestHvAdapterReadDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		idle, caller, want time.Duration
+		wantErr            error
+	}{
+		{"default waits for caller", 0, 10 * time.Minute, 10 * time.Minute, context.DeadlineExceeded},
+		{"configured idle", time.Minute, 10 * time.Minute, time.Minute, os.ErrDeadlineExceeded},
+		{"earlier caller", time.Minute, time.Second, time.Second, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer func() { _ = server.Close() }()
+				adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: tc.idle}, maxHvPendingBytes)
+				defer func() { _ = adapter.Close() }()
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
+				defer cancel()
+				_, err := adapter.ReadContext(ctx, make([]byte, 1))
+				if elapsed := time.Since(start); elapsed != tc.want || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("read returned %v after %v, want %v after %v", err, elapsed, tc.wantErr, tc.want)
+				}
+			})
+		})
+	}
+}
+
+func TestHvAdapterWriteDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		write, caller, want time.Duration
+		queued              bool
+	}{
+		{"default", 0, time.Minute, 30 * time.Second, false},
+		{"extended", time.Minute, 10 * time.Minute, time.Minute, false},
+		{"queued", 2 * time.Second, time.Minute, 2 * time.Second, true},
+		{"caller during write", time.Minute, time.Second, time.Second, false},
+		{"caller while queued", time.Minute, time.Second, time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, server := net.Pipe()
+				defer func() { _ = server.Close() }()
+				adapter := newHvOutOfProcAdapter(client, hvsock.Options{WriteTimeout: tc.write}, maxHvPendingBytes)
+				defer func() { _ = adapter.Close() }()
+				if tc.queued {
+					adapter.writeSlot <- struct{}{}
+				}
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
+				defer cancel()
+				err := adapter.SendCommandContext(ctx, uuid.Nil)
+				if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("expected a write timeout, got %v", err)
+				}
+				if elapsed := time.Since(start); elapsed != tc.want {
+					t.Fatalf("write waited %v, want %v", elapsed, tc.want)
+				}
+			})
+		})
 	}
 }
 
@@ -303,7 +379,7 @@ func newHvStopFixture(t *testing.T) (*hvOutOfProcAdapter, *outofproc.Transport, 
 	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	adapter := newHvOutOfProcAdapter(client, 0, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
 	t.Cleanup(func() { _ = adapter.Close() })
 	return adapter, outofproc.NewTransportFromReadWriter(server), server
 }

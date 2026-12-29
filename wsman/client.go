@@ -22,6 +22,7 @@ import (
 type Client struct {
 	endpoint  string
 	transport *transport.HTTPTransport
+	options   RequestOptions
 	sessionMu sync.RWMutex
 	sessionID string
 
@@ -111,17 +112,9 @@ func (c *Client) CreateWinRSShell(ctx context.Context, options map[string]string
 }
 
 func (c *Client) create(ctx context.Context, resourceURI string, options map[string]string, creationXML, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
-	env := NewEnvelope().
-		WithAction(ActionCreate).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionCreate).
 		WithResourceURI(resourceURI).
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithShellNamespace()
 
 	idleTimeout := "PT30M"
@@ -202,17 +195,9 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 // For PSRP: commandID is a GUID, arguments is empty (PSRP doesn't use them).
 // For WinRS: commandID is the executable, arguments are the command-line args.
 func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID, arguments string) (string, error) {
-	env := NewEnvelope().
-		WithAction(ActionCommand).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionCommand).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
 		WithShellNamespace()
 
 	// Add all selectors
@@ -249,17 +234,9 @@ func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID,
 func (c *Client) Send(ctx context.Context, epr *EndpointReference, commandID, stream string, data []byte) error {
 	encoded := base64.StdEncoding.EncodeToString(data)
 
-	env := NewEnvelope().
-		WithAction(ActionSend).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSend).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -366,17 +343,9 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	default:
 	}
 
-	env := NewEnvelope().
-		WithAction(ActionSend).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSend).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -413,17 +382,9 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 
 // Receive retrieves output from a command's output streams.
 func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
-	env := NewEnvelope().
-		WithAction(ActionReceive).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionReceive).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT1S").
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True").
 		WithShellNamespace()
 
@@ -489,15 +450,8 @@ func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID 
 
 // Signal sends a signal to a command.
 func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, code string) error {
-	env := NewEnvelope().
-		WithAction(ActionSignal).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSignal).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -518,13 +472,8 @@ func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, 
 
 // Delete deletes a shell.
 func (c *Client) Delete(ctx context.Context, epr *EndpointReference) error {
-	env := NewEnvelope().
-		WithAction(ActionDelete).
-		WithTo(c.endpoint).
-		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + uuid.New().String()).
-		WithSessionID(c.SessionID()).
-		WithReplyTo(AddressAnonymous)
+	env := c.newRequest(ActionDelete).
+		WithResourceURI(epr.ResourceURI)
 
 	for _, s := range epr.Selectors {
 		env.WithSelector(s.Name, s.Value)
@@ -637,13 +586,8 @@ func (e *StreamDecodeError) Unwrap() error {
 // Disconnect disconnects the shell on the server without closing it.
 // The shell remains active and can be reconnected to later.
 func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
-	env := NewEnvelope().
-		WithAction(ActionDisconnect).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionDisconnect).
 		WithResourceURI(epr.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
 		WithShellNamespace()
 
 	for _, s := range epr.Selectors {
@@ -677,13 +621,8 @@ func (c *Client) Reconnect(ctx context.Context, shellID string) error {
 	// If it DOES, then the user must provide ALL selectors, which is hard.
 	// For now, valid assumption is ShellID is unique enough for Reconnect.
 
-	env := NewEnvelope().
-		WithAction(ActionReconnect).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionReconnect).
 		WithResourceURI(ResourceURIPowerShell).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
 		WithShellNamespace().
 		WithSelector("ShellId", shellID)
 
@@ -724,18 +663,10 @@ func ValidCommandID(id string) bool {
 }
 
 func (c *Client) connectEnvelope(shellID, resourceURI string) *Envelope {
-	return NewEnvelope().
-		WithAction(ActionConnect).
-		WithTo(c.endpoint).
+	return c.newRequest(ActionConnect).
 		WithResourceURI(resourceURI).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
 		WithShellNamespace().
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
-		WithLocale("en-US").
-		WithDataLocale("en-US").
 		WithOptionMustComply("ProtocolVersion", "2.2").
 		WithSelector("ShellId", shellID)
 }
@@ -806,15 +737,9 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 	if expires <= 0 {
 		return nil, errors.New("subscription expiry must be positive")
 	}
-	env := NewEnvelope().
-		WithAction(ActionSubscribe).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionSubscribe).
 		WithResourceURI(resourceURI).
-		WithMessageID("uuid:"+strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
 		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S").
 		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
 
 	// Subscribe Body
@@ -823,7 +748,7 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 		Delivery: Delivery{
 			Mode: DeliveryModePull,
 		},
-		Expires: subscriptionDuration(expires),
+		Expires: xmlDuration(expires),
 		Filter: Filter{
 			Dialect: "http://schemas.microsoft.com/wbem/wsman/1/WQL",
 			Query:   filter,
@@ -861,7 +786,7 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 	return sub, nil
 }
 
-func subscriptionDuration(expires time.Duration) string {
+func xmlDuration(expires time.Duration) string {
 	switch {
 	case expires%time.Hour == 0:
 		return fmt.Sprintf("PT%dH", expires/time.Hour)
@@ -881,15 +806,10 @@ func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
 		return fmt.Errorf("missing subscription manager endpoint")
 	}
 
-	env := NewEnvelope().
-		WithAction(ActionUnsubscribe).
+	env := c.newRequest(ActionUnsubscribe).
 		WithTo(sub.Manager.Address). // Send to Manager Address
 		WithResourceURI(sub.Manager.ResourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S")
+		WithMaxEnvelopeSize(512000)
 
 	// Add Selectors from Manager
 	for _, s := range sub.Manager.Selectors {
@@ -921,15 +841,9 @@ func (c *Client) Pull(ctx context.Context, resourceURI string, enumContext strin
 		maxElements = 100
 	}
 
-	env := NewEnvelope().
-		WithAction(ActionPull).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionPull).
 		WithResourceURI(resourceURI).
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT20S")
+		WithMaxEnvelopeSize(512000)
 
 	// Pull Body
 	body := Pull{

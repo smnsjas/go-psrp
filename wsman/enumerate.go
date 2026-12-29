@@ -5,8 +5,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
-
-	"github.com/google/uuid"
 )
 
 func xmlText(v string) string {
@@ -46,15 +44,9 @@ type enumerateResponse struct {
 // Enumerate lists available shells on the server.
 // Returns a list of shells with their IDs, which can be used for reconnection.
 func (c *Client) Enumerate(ctx context.Context) ([]EnumerateShell, error) {
-	env := NewEnvelope().
-		WithAction(ActionEnumerate).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionEnumerate).
 		WithResourceURI(NsShell). // Use shell namespace to enumerate shells
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S")
+		WithMaxEnvelopeSize(512000)
 
 	// Body with OptimizeEnumeration and MaxElements
 	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">
@@ -96,15 +88,9 @@ func (c *Client) Enumerate(ctx context.Context) ([]EnumerateShell, error) {
 // EnumerateCommands lists commands (pipelines) for a specific shell.
 // This is used to discover disconnected pipelines within a shell.
 func (c *Client) EnumerateCommands(ctx context.Context, shellID string) ([]string, error) {
-	env := NewEnvelope().
-		WithAction(ActionEnumerate).
-		WithTo(c.endpoint).
+	env := c.newRequest(ActionEnumerate).
 		WithResourceURI(NsShell + "/Command"). // Command resource URI
-		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
-		WithReplyTo(AddressAnonymous).
-		WithSessionID(c.SessionID()).
-		WithMaxEnvelopeSize(512000).
-		WithOperationTimeout("PT60S")
+		WithMaxEnvelopeSize(512000)
 
 	// Body with filter by ShellId
 	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">

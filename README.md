@@ -55,7 +55,7 @@ On Windows, omit `-user` to use your signed-in account through SSPI.
 ```
 
 The command runs on the server. For a local PowerShell smoke test without
-WinRM, see the [go-psrpcore example](https://github.com/smnsjas/go-psrpcore/tree/b45ae2bac8012097466d42f0f444459c0048b3c2/cmd/psrp-client).
+WinRM, see the [go-psrpcore example](https://github.com/smnsjas/go-psrpcore/tree/5a1ad12f53a1e3cf83968f5b7ab3a7a7dc8123a0/cmd/psrp-client).
 For Kerberos, Hyper-V and other options see [CLI tool](#cli-tool).
 
 ### Cross-compile from macOS or Linux
@@ -461,6 +461,40 @@ cfg.KeepAliveInterval = 30 * time.Second
 // Example: Set to 1 hour
 cfg.IdleTimeout = "PT1H"
 ```
+
+### Choosing timeouts and delivery behavior
+
+Set these fields before calling `client.New`. The command context still
+controls the overall operation. A longer WSMan server timeout cannot extend
+the HTTP request deadline in `Config.Timeout`.
+
+| Config field | CLI option | Default and scope |
+| --- | --- | --- |
+| `RunspaceOpenTimeout` | `-open-timeout` | 1 minute for session setup |
+| `PipelineChannelTimeout` | `-channel-timeout` | 5 seconds to deliver a record to a full stream before returning `ErrBufferFull` |
+| `WSManOptions.Locale`, `DataLocale` | `-locale`, `-data-locale` | Shell messages use `en-US`. Data formatting follows the message locale unless specified separately. |
+| `WSManOptions.OperationTimeout` | `-wsman-operation-timeout` | 60 seconds for requests such as Create, Command and Send |
+| `WSManOptions.ReceiveTimeout` | `-wsman-receive-timeout` | 1 second per Receive poll. Polling continues after an empty response. |
+| `HvSocketOptions.AuthTimeout` | `-hv-auth-timeout` | 10 seconds for the broker dial and each authentication stage separately |
+| `HvSocketOptions.WriteTimeout` | `-hv-write-timeout` | 30 seconds per packet, including time waiting for a previous write |
+| `HvSocketOptions.ReadIdleTimeout` | `-hv-read-idle-timeout` | Disabled. A timeout during a handshake or a partial fragment can fail the session. |
+
+PowerShell Direct reads broker replies through the first NUL byte. For
+older brokers without a terminator, `HvSocketOptions.ReplyIdleTimeout`
+(`-hv-reply-idle-timeout`) defaults to 250 ms. A longer pause between
+fragments can still truncate a reply. When the broker terminates both version
+and token replies, enable `HvSocketOptions.RequireReplyTerminator`
+(`-hv-require-terminator`) and leave the idle setting at zero.
+
+For subscriptions, `client.SubscribeOptions` accepts `EventBuffer`
+(`-event-buffer`, 100 XML batches), `ErrorBuffer` (`-event-error-buffer`,
+10 errors) and `PullTimeout` (`-event-pull-timeout`, 45 seconds per request).
+The default policy drops the incoming batch when the queue fills.
+`sub.DroppedBatches()` counts these drops even if the error queue is full.
+The CLI reports drops and exits with a failure status. Setting
+`OverflowPolicy` to `client.EventOverflowBlock` (`-event-block`) pauses
+polling until space is available or the subscription ends. Server retention
+and subscription expiry still apply.
 
 ### Proxy Configuration
 

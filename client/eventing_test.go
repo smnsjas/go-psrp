@@ -2,11 +2,13 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/smnsjas/go-psrp/wsman/transport"
@@ -171,5 +173,172 @@ func TestSubscribe_InputValidation(t *testing.T) {
 		t.Error("Expected error for huge query, got nil")
 	} else if !strings.Contains(err.Error(), "query too long") {
 		t.Errorf("Expected 'query too long' error, got: %v", err)
+	}
+}
+
+func TestSubscribeOptionsValidation(t *testing.T) {
+	var defaults SubscribeOptions
+	if err := defaults.Validate(); err != nil || defaults != (SubscribeOptions{}) {
+		t.Fatalf("Validate should accept and preserve zero defaults, got %+v, %v", defaults, err)
+	}
+	for name, opt := range map[string]SubscribeOptions{
+		"oversize resource URI":   {ResourceURI: strings.Repeat("x", 2049)},
+		"negative expiry":         {Expires: -time.Second},
+		"negative poll interval":  {PollInterval: -time.Second},
+		"negative event capacity": {EventBuffer: -1},
+		"negative error capacity": {ErrorBuffer: -1},
+		"oversize event capacity": {EventBuffer: 65537},
+		"oversize error capacity": {ErrorBuffer: 65537},
+		"negative pull timeout":   {PullTimeout: -time.Second},
+		"unknown overflow policy": {OverflowPolicy: 99},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := opt.Validate(); err == nil {
+				t.Fatal("Validate accepted invalid options")
+			}
+			_, err := new(Client).Subscribe(t.Context(), "query", opt)
+			if err == nil || errors.Is(err, ErrNotConnected) {
+				t.Fatalf("expected validation before connecting, got %v", err)
+			}
+		})
+	}
+}
+
+// subscribeWithPull uses a real WSMan client with a scripted HTTP peer.
+func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Context) (string, error)) *EventSubscription {
+	t.Helper()
+	c, err := New("https://server", Config{Username: testUsername, Password: testPassword, AuthType: AuthBasic})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := transport.NewHTTPTransport()
+	tr.Client().Transport = &MockHTTPTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		var response string
+		switch body := string(data); {
+		case strings.Contains(body, "<wse:Subscribe "):
+			response = `<SubscribeResponse><EnumerationContext>ctx</EnumerationContext>
+				<SubscriptionManager><Address>http://mgr</Address></SubscriptionManager></SubscribeResponse>`
+		case strings.Contains(body, "<wsen:Pull "):
+			items, err := pull(req.Context())
+			if err != nil {
+				return nil, err
+			}
+			response = "<PullResponse><Items>" + items + "</Items></PullResponse>"
+		case strings.Contains(body, "Unsubscribe"):
+			response = "<UnsubscribeResponse/>"
+		default:
+			return nil, fmt.Errorf("unexpected request: %s", body)
+		}
+		envelope := `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>` + response + "</s:Body></s:Envelope>"
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(envelope))}, nil
+	}}
+	c.wsman.SetTransport(tr)
+	sub, err := c.Subscribe(t.Context(), "query", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sub.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	return sub
+}
+
+func TestSubscribeDropNewestCountsBatchesWithFullErrorQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pulls := 0
+		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, ErrorBuffer: 1}
+		sub := subscribeWithPull(t, opts, func(context.Context) (string, error) {
+			pulls++
+			return fmt.Sprintf("<Event>%d</Event><Event/>", pulls), nil
+		})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if err := sub.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if n := sub.DroppedBatches(); n != 2 {
+			t.Fatalf("dropped %d batches, want 2", n)
+		}
+		if len(sub.Events) != 1 || string(<-sub.Events) != "<Event>1</Event><Event/>" {
+			t.Fatal("expected only the first XML batch")
+		}
+		if len(sub.Errors) != 1 || !errors.Is(<-sub.Errors, ErrEventBufferFull) {
+			t.Fatal("expected just one overflow warning")
+		}
+	})
+}
+
+func TestSubscribeBlockResumesAndStopsOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pulls := 0
+		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, OverflowPolicy: EventOverflowBlock}
+		sub := subscribeWithPull(t, opts, func(context.Context) (string, error) {
+			pulls++
+			return fmt.Sprintf("<Event>%d</Event>", pulls), nil
+		})
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if pulls != 2 || string(<-sub.Events) != "<Event>1</Event>" {
+			t.Fatal("expected polling to pause while delivering the second batch")
+		}
+		synctest.Wait()
+		if pulls != 3 {
+			t.Fatalf("expected third pull after making room, got %d pulls", pulls)
+		}
+		start := time.Now()
+		if err := sub.Close(); err != nil || time.Since(start) != 0 {
+			t.Fatalf("Close did not interrupt blocked delivery immediately: %v", err)
+		}
+		if string(<-sub.Events) != "<Event>2</Event>" || sub.DroppedBatches() != 0 {
+			t.Fatal("second batch was not preserved")
+		}
+		if err, ok := <-sub.Errors; ok {
+			t.Fatalf("unexpected shutdown error: %v", err)
+		}
+	})
+}
+
+func TestSubscribePullTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		opts SubscribeOptions
+		want time.Duration
+	}{
+		{"default", SubscribeOptions{}, 45 * time.Second},
+		{"configured", SubscribeOptions{PullTimeout: 51 * time.Second}, 51 * time.Second},
+		{"earlier expiry", SubscribeOptions{Expires: 9 * time.Second}, 7 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sub := subscribeWithPull(t, tt.opts, func(ctx context.Context) (string, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) != tt.want {
+						t.Errorf("pull timeout = %v, want %v", time.Until(deadline), tt.want)
+					}
+					<-ctx.Done()
+					return "", ctx.Err()
+				})
+				if cap(sub.Events) != 100 || cap(sub.Errors) != 10 {
+					t.Fatal("unexpected default queue sizes")
+				}
+				err, ok := <-sub.Errors
+				if tt.opts.Expires != 0 {
+					if ok {
+						t.Fatalf("unexpected error at subscription expiry: %v", err)
+					}
+				} else if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected Pull deadline error, got %v", err)
+				}
+			})
+		})
 	}
 }

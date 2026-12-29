@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"sync"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/hvsock"
@@ -34,6 +33,7 @@ type HvSocketBackend struct {
 	username   string
 	password   string
 	configName string
+	options    hvsock.Options
 
 	adapter *hvOutOfProcAdapter
 	pool    *runspace.Pool
@@ -54,6 +54,23 @@ func NewHvSocketBackend(vmID uuid.UUID, domain, username, password, configName s
 	}
 }
 
+// SetOptions configures authentication and packet timeouts before Connect.
+func (b *HvSocketBackend) SetOptions(opts hvsock.Options) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return ErrPoolClosed
+	}
+	if b.connected {
+		return errors.New("hvsock: cannot change options while connected")
+	}
+	b.options = opts
+	return nil
+}
+
 func (b *HvSocketBackend) Connect(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -66,13 +83,13 @@ func (b *HvSocketBackend) Connect(ctx context.Context) error {
 	}
 
 	hvDebugf("Connecting to VM %s", b.vmID)
-	conn, err := hvsock.ConnectAndAuthenticate(ctx, b.vmID, b.domain, b.username, b.password, b.configName)
+	conn, err := hvsock.ConnectAndAuthenticateWithOptions(ctx, b.vmID, b.domain, b.username, b.password, b.configName, b.options)
 	if err != nil {
 		return fmt.Errorf("hvsock connect: %w", err)
 	}
 
 	// The authentication stage clears its deadline before handing off the socket.
-	b.adapter = newHvOutOfProcAdapter(conn, 5*time.Minute, maxHvPendingBytes)
+	b.adapter = newHvOutOfProcAdapter(conn, b.options, maxHvPendingBytes)
 	hvDebugf("HvSocket adapter ready for pool %s", b.poolID)
 	b.connected = true
 	return nil
