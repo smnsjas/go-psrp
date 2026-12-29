@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/hvsock"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
@@ -19,6 +20,11 @@ type HvSocketBackend struct{}
 // NewHvSocketBackend creates a stub backend for non-Windows platforms.
 func NewHvSocketBackend(_ uuid.UUID, _, _, _, _ string, _ uuid.UUID) *HvSocketBackend {
 	return &HvSocketBackend{}
+}
+
+// SetOptions validates options before Connect, which requires Windows.
+func (b *HvSocketBackend) SetOptions(opts hvsock.Options) error {
+	return opts.Validate()
 }
 
 // Connect returns an error on non-Windows platforms.

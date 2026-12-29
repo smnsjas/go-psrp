@@ -40,14 +40,14 @@ func (c *Config) Validate() error {
 		if c.Username == "" || c.Password == "" {
 			return errors.New("PowerShell Direct requires a username and password")
 		}
-		return nil
+		return c.HvSocketOptions.Validate()
 	}
 	return c.validateWSMan()
 }
 
 func (c *Config) validateSessionLimits() error {
-	if c.MaxMessageBytes < 0 || c.MaxOutputBytes < 0 || c.Timeout < 0 ||
-		c.RunspaceOpenTimeout < 0 || c.KeepAliveInterval < 0 {
+	if c.MaxMessageBytes < 0 || c.MaxOutputBytes < 0 ||
+		min(c.Timeout, c.RunspaceOpenTimeout, c.KeepAliveInterval, c.PipelineChannelTimeout) < 0 {
 		return errors.New("negative session limit or timeout")
 	}
 	if c.MaxRunspaces < 0 || c.MaxRunspaces > math.MaxInt32 ||
@@ -64,6 +64,9 @@ func (c *Config) validateSessionLimits() error {
 }
 
 func (c *Config) validateWSMan() error {
+	if err := c.WSManOptions.Validate(); err != nil {
+		return err
+	}
 	if c.ResourceURI != "" {
 		u, err := url.Parse(c.ResourceURI)
 		if err != nil || !isAbsoluteHTTPURL(u) {
@@ -226,6 +229,9 @@ func New(hostname string, cfg Config) (*Client, error) {
 	tr := transport.NewHTTPTransport(transport.WithTimeout(cfg.Timeout), transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify), transport.WithProxy(cfg.ProxyURL))
 	tr.Client().Transport = a.Transport(tr.Client().Transport)
 	c.transport = tr
-	c.wsman = wsman.NewClient(c.endpoint, tr)
+	c.wsman, err = wsman.NewClientWithOptions(c.endpoint, tr, cfg.WSManOptions)
+	if err != nil {
+		return nil, err
+	}
 	return c, nil
 }

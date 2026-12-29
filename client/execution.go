@@ -139,6 +139,12 @@ func (c *Client) collect(sr *StreamResult) (*Result, error) {
 	return out, err
 }
 
+func (c *Client) configurePipeline(pl *pipeline.Pipeline) {
+	if timeout := c.config.PipelineChannelTimeout; timeout > 0 {
+		pl.SetChannelTimeout(timeout)
+	}
+}
+
 // startPipeline owns registration until it returns a successfully invoked pipeline.
 func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pipeline, io.Reader, func(), error) {
 	c.mu.Lock()
@@ -157,6 +163,7 @@ func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pi
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create pipeline: %w", err)
 	}
+	c.configurePipeline(pl)
 	var payload string
 	var continuation [][]byte
 	t, isWSMan := backend.Transport().(*powershell.WSManTransport)

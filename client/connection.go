@@ -49,7 +49,11 @@ func (c *Client) newBackend(id uuid.UUID) (powershell.RunspaceBackend, error) {
 		if err != nil {
 			return nil, err
 		}
-		return powershell.NewHvSocketBackend(vm, c.config.Domain, c.config.Username, c.config.Password, c.config.ConfigurationName, id), nil
+		b := powershell.NewHvSocketBackend(vm, c.config.Domain, c.config.Username, c.config.Password, c.config.ConfigurationName, id)
+		if err := b.SetOptions(c.config.HvSocketOptions); err != nil {
+			return nil, err
+		}
+		return b, nil
 	}
 	if c.wsman == nil {
 		return nil, errors.New("missing WSMan client")

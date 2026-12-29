@@ -185,6 +185,7 @@ func (c *Client) prepareRecoveryPipeline(ctx context.Context, pool *runspace.Poo
 		return pl, nil
 	}
 	pl := pipeline.NewWithID(pool, pool.ID(), id)
+	c.configurePipeline(pl)
 	if err := pool.AdoptPipeline(pl); err != nil {
 		pl.Cancel()
 		return nil, err

@@ -24,16 +24,25 @@ func dialServiceWithTimeout(ctx context.Context, vmID, serviceID uuid.UUID, time
 // 2. Connect to PS process, exchange token
 // Returns the final connection ready for PSRP protocol.
 func ConnectAndAuthenticate(ctx context.Context, vmID uuid.UUID, domain, user, pass, configName string) (net.Conn, error) {
+	return ConnectAndAuthenticateWithOptions(ctx, vmID, domain, user, pass, configName, Options{})
+}
+
+// ConnectAndAuthenticateWithOptions performs both stages with the supplied
+// authentication options. The returned socket has no read or write deadlines.
+func ConnectAndAuthenticateWithOptions(ctx context.Context, vmID uuid.UUID, domain, user, pass, configName string, opts Options) (net.Conn, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
 	debugf("=== Stage 1: Connecting to Broker ===")
 
 	// Stage 1: Connect to broker service (vmicvmsession)
-	brokerConn, err := dialServiceWithTimeout(ctx, vmID, PsrpBrokerServiceID, defaultAuthTimeout)
+	brokerConn, err := dialServiceWithTimeout(ctx, vmID, PsrpBrokerServiceID, opts.authTimeout())
 	if err != nil {
 		return nil, fmt.Errorf("dial broker: %w", err)
 	}
 
 	// Authenticate with broker and get token
-	token, err := authenticateBrokerContext(ctx, brokerConn, domain, user, pass, configName)
+	token, err := authenticateBrokerContext(ctx, brokerConn, domain, user, pass, configName, opts)
 	brokerCloseErr := brokerConn.Close()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("broker auth: %w", err), brokerCloseErr)
@@ -52,7 +61,7 @@ func ConnectAndAuthenticate(ctx context.Context, vmID uuid.UUID, domain, user, p
 	if err != nil {
 		return nil, err
 	}
-	if err := authenticateTokenContext(ctx, psConn, token); err != nil {
+	if err := authenticateTokenContext(ctx, psConn, token, opts); err != nil {
 		return nil, errors.Join(fmt.Errorf("ps auth: %w", err), psConn.Close())
 	}
 

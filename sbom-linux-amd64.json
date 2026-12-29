@@ -123,7 +123,7 @@
       "version": "v0.0.0-20260108200318-21a2243a4ddc"
     },
     {
-      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+      "bom-ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261229142318-5a1ad12f53a1?type=module",
       "externalReferences": [
         {
           "type": "vcs",
@@ -133,14 +133,14 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "562084a2eb67c7f809d5bff6facf2ab5d79b2ce9a7dd0bc0fd24d458351bc5ea"
+          "content": "2cef438ec95ff36a4e11192c55cf2d7eadea02cb388233c8c683d880e04b8b81"
         }
       ],
       "name": "github.com/smnsjas/go-psrpcore",
-      "purl": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?goarch=amd64&goos=linux&type=module",
+      "purl": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261229142318-5a1ad12f53a1?goarch=amd64&goos=linux&type=module",
       "scope": "required",
       "type": "library",
-      "version": "v0.0.0-20261222202358-b45ae2bac801"
+      "version": "v0.0.0-20261229142318-5a1ad12f53a1"
     },
     {
       "bom-ref": "pkg:golang/golang.org/x/crypto@v0.62.0?type=module",
@@ -192,7 +192,7 @@
         "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
         "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
         "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
-        "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module",
+        "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261229142318-5a1ad12f53a1?type=module",
         "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
         "pkg:golang/golang.org/x/term@v0.49.0?type=module"
       ],
@@ -236,7 +236,7 @@
       "dependsOn": [
         "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
       ],
-      "ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261222202358-b45ae2bac801?type=module"
+      "ref": "pkg:golang/github.com/smnsjas/go-psrpcore@v0.0.0-20261229142318-5a1ad12f53a1?type=module"
     },
     {
       "dependsOn": [

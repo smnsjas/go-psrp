@@ -1,6 +1,7 @@
 package powershell
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/hvsock"
 	"github.com/smnsjas/go-psrpcore/outofproc"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 )
@@ -42,18 +44,19 @@ type hvOutOfProcAdapter struct {
 	signalMu   sync.Mutex
 	signalAcks map[uuid.UUID]chan struct{}
 
-	readTimeout time.Duration
+	readTimeout  time.Duration
+	writeTimeout time.Duration
 }
 
 const (
-	maxHvPendingBytes   = 4 << 20
-	maxHvPendingPackets = 256
-	hvWriteTimeout      = 30 * time.Second
-	hvStopTimeout       = 2 * time.Second
+	maxHvPendingBytes     = 4 << 20
+	maxHvPendingPackets   = 256
+	defaultHvWriteTimeout = 30 * time.Second
+	hvStopTimeout         = 2 * time.Second
 )
 
 func newHvOutOfProcAdapter(
-	socket net.Conn, readTimeout time.Duration, maxPendingBytes int,
+	socket net.Conn, opts hvsock.Options, maxPendingBytes int,
 ) *hvOutOfProcAdapter {
 	adapterCtx, cancel := context.WithCancel(context.Background())
 	a := &hvOutOfProcAdapter{
@@ -68,7 +71,8 @@ func newHvOutOfProcAdapter(
 		ctx:             adapterCtx,
 		cancel:          cancel,
 		readLoopDone:    make(chan struct{}),
-		readTimeout:     readTimeout,
+		readTimeout:     opts.ReadIdleTimeout,
+		writeTimeout:    cmp.Or(opts.WriteTimeout, defaultHvWriteTimeout),
 	}
 
 	go a.readLoop()
@@ -232,7 +236,11 @@ func (a *hvOutOfProcAdapter) WriteContext(ctx context.Context, p []byte) (int, e
 }
 
 func (a *hvOutOfProcAdapter) SendCommand(pipelineGUID uuid.UUID) error {
-	return a.writePacket(a.ctx, func() error { return a.transport.SendCommand(pipelineGUID) })
+	return a.SendCommandContext(a.ctx, pipelineGUID)
+}
+
+func (a *hvOutOfProcAdapter) SendCommandContext(ctx context.Context, pipelineGUID uuid.UUID) error {
+	return a.writePacket(ctx, func() error { return a.transport.SendCommand(pipelineGUID) })
 }
 
 func (a *hvOutOfProcAdapter) SendPipelineData(pipelineGUID uuid.UUID, data []byte) error {
@@ -269,7 +277,7 @@ func (a *hvOutOfProcAdapter) SendPipelineDataBatchContext(ctx context.Context, p
 // writePacket serializes all OutOfProc writes so each packet owns its socket
 // deadline. Waiting behind another packet also respects the caller's context.
 func (a *hvOutOfProcAdapter) writePacket(ctx context.Context, send func() error) error {
-	ctx, cancel := context.WithTimeout(ctx, hvWriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, a.writeTimeout)
 	defer cancel()
 	select {
 	case a.writeSlot <- struct{}{}:
