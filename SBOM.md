@@ -10,7 +10,9 @@ The checked-in CycloneDX 1.6 documents list the dependencies of each
 CI builds the binary for each target with Go 1.27.5 and generates the
 corresponding BOM with CycloneDX `cyclonedx-gomod` v1.12.0 using the same Go
 build constraints. The generator omits the timestamp and the script normalizes
-the Git-derived application version, preserving dependency versions and hashes.
+the Git-derived application version. The script omits the hashes of the
+generator executable because they vary by build host. It keeps the generator
+name and version and all dependency versions and hashes.
 The script compares each binary's embedded dependency list with its BOM. CI
 fails if they differ or generated output drifts from the checked-in files.
 

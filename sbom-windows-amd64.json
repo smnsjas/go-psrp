@@ -350,28 +350,6 @@
             "url": "https://cyclonedx.org"
           }
         ],
-        "hashes": [
-          {
-            "alg": "MD5",
-            "content": "02cb472c9502f79875cbc0a2dff33fd9"
-          },
-          {
-            "alg": "SHA-1",
-            "content": "c73ab9dd40e461e009e8ab8155d82b94f5e2e0a5"
-          },
-          {
-            "alg": "SHA-256",
-            "content": "1dfcf2b0e670a996dcc2cd8b691fe066f0891bfc6a019f7968aacb92727dbe1a"
-          },
-          {
-            "alg": "SHA-384",
-            "content": "d36d59cc1031ebdd9c09f6d60ed3c7a89bdffbd854106c54221811405276be7ce87bad53768e2fb763ef82999556a007"
-          },
-          {
-            "alg": "SHA-512",
-            "content": "cfebcc46a1fc716104182e1d1ddbcd53c4d427e1cabdc7ac1b820cff258e5b753fba3b9c545e719012477bf8f305c8ec26f3b79404d1c20d47c4a225adfc4e4b"
-          }
-        ],
         "name": "cyclonedx-gomod",
         "vendor": "CycloneDX",
         "version": "v1.12.0"

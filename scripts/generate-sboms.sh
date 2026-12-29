@@ -15,7 +15,9 @@ for target in "${targets[@]}"; do
   GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 "$work/cyclonedx-gomod" app -json -noserial -notimestamp \
     -main ./cmd/psrp-client -output "$work/raw.json" .
   jq -S '
-    (.metadata.component.version) as $oldVersion
+    # The generator executable is built for the host, not the target.
+    del(.metadata.tools[] | select(.name == "cyclonedx-gomod") | .hashes)
+    | .metadata.component.version as $oldVersion
     | .metadata.component["bom-ref"] as $oldRef
     | ($oldRef | split("@" + $oldVersion + "?") | join("@0.0.0?")) as $ref
     | .metadata.component["bom-ref"] = $ref
