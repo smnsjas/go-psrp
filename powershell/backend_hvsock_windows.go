@@ -89,7 +89,7 @@ func (b *HvSocketBackend) Connect(ctx context.Context) error {
 	}
 
 	// The authentication stage clears its deadline before handing off the socket.
-	b.adapter = newHvOutOfProcAdapter(conn, b.options, maxHvPendingBytes)
+	b.adapter = newHvOutOfProcAdapter(conn, b.options, maxHvPendingPackets)
 	hvDebugf("HvSocket adapter ready for pool %s", b.poolID)
 	b.connected = true
 	return nil
@@ -184,8 +184,9 @@ func (b *HvSocketBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipel
 	// The adapter handles all output. The cleanup targets the original socket
 	// and pipeline, even when a later session has reconnected to the same VM.
 	cleanup := sync.OnceFunc(func() {
-		if err := adapter.stopFailedPipeline(ctx, p, active); err != nil && active() {
-			hvDebugf("Stop acknowledgment unavailable for pipeline %s", p.ID())
+		if err := adapter.finishPipeline(ctx, p, active); err != nil && active() {
+			hvDebugf("Unconfirmed cleanup for pipeline %s; retiring the original socket", p.ID())
+			_ = adapter.Close()
 		}
 	})
 	return nil, cleanup, nil

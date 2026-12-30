@@ -27,8 +27,8 @@ type Options struct {
 	// A timeout during the PSRP handshake or mid-fragment can fail the session.
 	ReadIdleTimeout time.Duration
 
-	// WriteTimeout bounds each PSRP packet write, including time queued
-	// behind another write. The default is 30 seconds.
+	// WriteTimeout bounds queueing, writing and waiting for a matching
+	// acknowledgment for each PSRP packet. The default is 30 seconds.
 	WriteTimeout time.Duration
 }
 

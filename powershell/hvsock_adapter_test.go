@@ -35,7 +35,7 @@ func TestHvBackendSetOptions(t *testing.T) {
 func TestHvAdapterBackpressureWithoutClientDataAck(t *testing.T) {
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = server.Close() })
-	adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: time.Second}, 8)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: time.Second}, 1)
 	t.Cleanup(func() { _ = adapter.Close() })
 	peer := outofproc.NewTransportFromReadWriter(server)
 	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
@@ -81,7 +81,7 @@ func TestHvAdapterBackpressureWithoutClientDataAck(t *testing.T) {
 func TestHvAdapterCloseInterruptsSocketRead(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
-	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingPackets)
 	readDone := make(chan error, 1)
 	go func() {
 		_, err := adapter.Read(make([]byte, 1))
@@ -110,7 +110,7 @@ func TestHvAdapterCloseInterruptsSocketRead(t *testing.T) {
 func TestHvAdapterReadContextCancelsDuringHandshake(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
-	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingPackets)
 	defer func() { _ = adapter.Close() }()
 	ctx, cancel := context.WithCancel(t.Context())
 	result := make(chan error, 1)
@@ -143,7 +143,7 @@ func TestHvAdapterReadDeadlines(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := net.Pipe()
 				defer func() { _ = server.Close() }()
-				adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: tc.idle}, maxHvPendingBytes)
+				adapter := newHvOutOfProcAdapter(client, hvsock.Options{ReadIdleTimeout: tc.idle}, maxHvPendingPackets)
 				defer func() { _ = adapter.Close() }()
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
@@ -173,7 +173,7 @@ func TestHvAdapterWriteDeadlines(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client, server := net.Pipe()
 				defer func() { _ = server.Close() }()
-				adapter := newHvOutOfProcAdapter(client, hvsock.Options{WriteTimeout: tc.write}, maxHvPendingBytes)
+				adapter := newHvOutOfProcAdapter(client, hvsock.Options{WriteTimeout: tc.write}, maxHvPendingPackets)
 				defer func() { _ = adapter.Close() }()
 				if tc.queued {
 					adapter.writeSlot <- struct{}{}
@@ -181,7 +181,7 @@ func TestHvAdapterWriteDeadlines(t *testing.T) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(t.Context(), tc.caller)
 				defer cancel()
-				err := adapter.SendCommandContext(ctx, uuid.Nil)
+				err := adapter.SendCommandContext(ctx, uuid.New())
 				if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatalf("expected a write timeout, got %v", err)
 				}
@@ -379,7 +379,7 @@ func newHvStopFixture(t *testing.T) (*hvOutOfProcAdapter, *outofproc.Transport, 
 	if err := server.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingBytes)
+	adapter := newHvOutOfProcAdapter(client, hvsock.Options{}, maxHvPendingPackets)
 	t.Cleanup(func() { _ = adapter.Close() })
 	return adapter, outofproc.NewTransportFromReadWriter(server), server
 }
