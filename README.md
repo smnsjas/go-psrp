@@ -486,15 +486,21 @@ the HTTP request deadline in `Config.Timeout`.
 | `WSManOptions.OperationTimeout` | `-wsman-operation-timeout` | 60 seconds for requests such as Create, Command and Send |
 | `WSManOptions.ReceiveTimeout` | `-wsman-receive-timeout` | 1 second per Receive poll. Polling continues after an empty response. |
 | `HvSocketOptions.AuthTimeout` | `-hv-auth-timeout` | 10 seconds for the broker dial and each authentication stage separately |
-| `HvSocketOptions.WriteTimeout` | `-hv-write-timeout` | 30 seconds per packet, including time waiting for a previous write |
+| `HvSocketOptions.WriteTimeout` | `-hv-write-timeout` | 30 seconds per packet, including queueing, writing and waiting for its acknowledgment |
 | `HvSocketOptions.ReadIdleTimeout` | `-hv-read-idle-timeout` | Disabled. A timeout during a handshake or a partial fragment can fail the session. |
 
 PowerShell Direct reads broker replies through the first NUL byte. For
 older brokers without a terminator, `HvSocketOptions.ReplyIdleTimeout`
-(`-hv-reply-idle-timeout`) defaults to 250 ms. A longer pause between
+(`-hv-reply-idle-timeout`) defaults to 250 ms. The two-stage Windows client
+measures this gap without canceling the socket receive. A longer pause between
 fragments can still truncate a reply. When the broker terminates both version
 and token replies, enable `HvSocketOptions.RequireReplyTerminator`
 (`-hv-require-terminator`) and leave the idle setting at zero.
+
+HvSocket uses the shared out-of-process adapter. It waits for a matching
+`CommandAck` before sending command data and for each `DataAck` before
+sending another fragment for the same command. A graceful shutdown closes
+commands before the session and waits for the corresponding `CloseAck` packets.
 
 ### Event polling and delivery
 

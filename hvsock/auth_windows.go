@@ -42,8 +42,9 @@ func ConnectAndAuthenticateWithOptions(ctx context.Context, vmID uuid.UUID, doma
 	}
 
 	// Authenticate with broker and get token
-	token, err := authenticateBrokerContext(ctx, brokerConn, domain, user, pass, configName, opts)
-	brokerCloseErr := brokerConn.Close()
+	broker := &handshakeConn{Conn: brokerConn}
+	token, err := authenticateBrokerContext(ctx, broker, domain, user, pass, configName, opts)
+	brokerCloseErr := broker.finish()
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("broker auth: %w", err), brokerCloseErr)
 	}
@@ -61,8 +62,12 @@ func ConnectAndAuthenticateWithOptions(ctx context.Context, vmID uuid.UUID, doma
 	if err != nil {
 		return nil, err
 	}
-	if err := authenticateTokenContext(ctx, psConn, token, opts); err != nil {
-		return nil, errors.Join(fmt.Errorf("ps auth: %w", err), psConn.Close())
+	server := &handshakeConn{Conn: psConn}
+	if err := authenticateTokenContext(ctx, server, token, opts); err != nil {
+		return nil, errors.Join(fmt.Errorf("ps auth: %w", err), server.finish())
+	}
+	if server.pending != nil {
+		return nil, errors.Join(errors.New("unfinished PowerShell authentication read"), server.finish())
 	}
 
 	debugf("=== Both stages complete - connection ready for PSRP ===")
@@ -92,6 +97,9 @@ func dialPowerShellProcess(ctx context.Context, vmID uuid.UUID) (net.Conn, error
 	delay := initialDelay
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		debugf("Stage 2 attempt %d/%d", attempt, maxRetries)
 
 		psConn, err := dialServiceWithTimeout(ctx, vmID, PsrpServerServiceID, dialTimeout)

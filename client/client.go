@@ -442,8 +442,9 @@ type Client struct {
 	operations  sync.WaitGroup
 
 	// Concurrency control
-	semaphore *poolSemaphore // Limits concurrent command execution
-	cmdMu     sync.Mutex     // Serializes command creation (NTLM auth requires this)
+	semaphore       *poolSemaphore // Limits concurrent command execution
+	commandGateOnce sync.Once
+	commandGate     chan struct{} // Serialize command creation while allowing queued callers to cancel.
 
 	// Logging
 	slogLogger *slog.Logger

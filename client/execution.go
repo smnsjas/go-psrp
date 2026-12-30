@@ -145,6 +145,21 @@ func (c *Client) configurePipeline(pl *pipeline.Pipeline) {
 	}
 }
 
+func (c *Client) acquireCommand(ctx context.Context) error {
+	c.commandGateOnce.Do(func() { c.commandGate = make(chan struct{}, 1) })
+	select {
+	case c.commandGate <- struct{}{}:
+		// The gate and cancellation can become ready together.
+		if err := ctx.Err(); err != nil {
+			<-c.commandGate
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // startPipeline owns registration until it returns a successfully invoked pipeline.
 func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pipeline, io.Reader, func(), error) {
 	c.mu.Lock()
@@ -154,12 +169,11 @@ func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pi
 		return nil, nil, nil, ErrNotConnected
 	}
 
-	c.cmdMu.Lock()
-	defer c.cmdMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := c.acquireCommand(ctx); err != nil {
 		return nil, nil, nil, err
 	}
-	pl, err := pool.CreatePipeline(script)
+	defer func() { <-c.commandGate }()
+	pl, err := pool.CreatePipelineContext(ctx, script)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create pipeline: %w", err)
 	}
