@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,7 +62,9 @@ func ReadResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 	if resp.ContentLength > limit {
 		return nil, ErrResponseTooLarge
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	// Leave room for the overflow probe even when limit is MaxInt64.
+	r := io.LimitReader(resp.Body, min(limit, math.MaxInt64-1)+1)
+	body, err := readBody(r, resp.ContentLength)
 	if err != nil {
 		return nil, err
 	}
@@ -68,6 +72,19 @@ func ReadResponseBody(resp *http.Response, limit int64) ([]byte, error) {
 		return nil, ErrResponseTooLarge
 	}
 	return body, nil
+}
+
+func readBody(r io.Reader, length int64) ([]byte, error) {
+	// Preallocate only for ordinary WinRM envelopes. Keep the streaming
+	// path for unknown lengths and large, untrusted size declarations.
+	if length < bytes.MinRead || length > 512<<10 {
+		return io.ReadAll(r)
+	}
+	// ReadFrom needs MinRead bytes of spare capacity to probe for EOF.
+	var buf bytes.Buffer
+	buf.Grow(int(length) + bytes.MinRead)
+	_, err := buf.ReadFrom(r)
+	return buf.Bytes(), err
 }
 
 // HTTPTransport handles HTTP/HTTPS communication for WSMan.
@@ -147,16 +164,17 @@ func WithInsecureSkipVerify(skip bool) HTTPTransportOption {
 	}
 }
 
-// WithTLSConfig sets a custom TLS configuration.
-// NOTE: MinVersion is enforced to be at least TLS 1.2 for security.
+// WithTLSConfig copies cfg, enforcing HTTP/1.1 and a minimum of TLS 1.2.
+// A nil configuration selects the verified TLS defaults.
 func WithTLSConfig(cfg *tls.Config) HTTPTransportOption {
 	return func(t *HTTPTransport) {
-		transport := t.ensureHTTPTransport()
-		// Enforce minimum TLS 1.2 regardless of user config
-		if cfg.MinVersion < tls.VersionTLS12 {
-			cfg.MinVersion = tls.VersionTLS12
+		local := cfg.Clone()
+		if local == nil {
+			local = &tls.Config{}
 		}
-		transport.TLSClientConfig = cfg
+		local.MinVersion = max(local.MinVersion, tls.VersionTLS12)
+		local.NextProtos = []string{"http/1.1"}
+		t.ensureHTTPTransport().TLSClientConfig = local
 	}
 }
 
@@ -196,7 +214,8 @@ func parseProxyOrigin(proxyURL string) (*url.URL, error) {
 	invalid := errors.New("transport: invalid proxy URL, expected an HTTP or HTTPS proxy origin")
 	parsed, err := url.Parse(proxyURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-		parsed.Hostname() == "" || (parsed.Path != "" && parsed.Path != "/") ||
+		parsed.Hostname() == "" || strings.HasSuffix(parsed.Host, ":") ||
+		(parsed.Path != "" && parsed.Path != "/") ||
 		parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, invalid
 	}
@@ -259,7 +278,8 @@ func (t *HTTPTransport) Post(ctx context.Context, url string, body []byte) ([]by
 	return respBody, nil
 }
 
-// Client returns the underlying HTTP client for advanced configuration.
+// Client returns the underlying HTTP client for configuration before first use.
+// Direct calls to Client().Do bypass the request and response checks in Post.
 func (t *HTTPTransport) Client() *http.Client {
 	return t.client
 }
