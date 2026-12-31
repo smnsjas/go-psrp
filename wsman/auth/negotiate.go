@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/go-krb5/krb5/gssapi"
@@ -70,12 +69,6 @@ type contextKey string
 const ContextKeyChannelBindings = contextKey("ChannelBindings")
 const tlsChannelBindingKey = contextKey("TLSChannelBinding")
 const verifiedTLSContextKey = contextKey("VerifiedTLS")
-
-const (
-	winrmBoundary         = "Encrypted Boundary"
-	winrmProtocol         = "application/HTTP-SPNEGO-session-encrypted"
-	winrmKerberosProtocol = "application/HTTP-Kerberos-session-encrypted"
-)
 
 func (rt *negotiateRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	if rt.requiresVerifiedTLS() {
@@ -186,7 +179,7 @@ func (rt *negotiateRoundTripper) authenticate(req *http.Request, scheme string) 
 		}
 
 		if offered == "" || (attempt > 0 && encoded == "") {
-			return resp, nil
+			return statusOnly(resp), nil
 		}
 		drainAuthResponse(resp)
 		ctx, err = rt.challengeContext(ctx, resp.TLS, conn)
@@ -216,10 +209,14 @@ func (rt *negotiateRoundTripper) authenticate(req *http.Request, scheme string) 
 }
 
 func (rt *negotiateRoundTripper) finishAuthentication(ctx context.Context, resp *http.Response, scheme, encoded string, sentToken bool) (*http.Response, error) {
-	if resp.StatusCode == http.StatusForbidden || (resp.StatusCode >= 300 && resp.StatusCode < 400) {
-		return resp, nil
+	// MS-WSMV 2.2.9.1 requires a 200 OK before sending the SOAP request.
+	if resp.StatusCode >= http.StatusMultipleChoices {
+		return statusOnly(resp), nil
 	}
 	drainAuthResponse(resp)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected %s authentication status %d", scheme, resp.StatusCode)
+	}
 	if !rt.provider.Complete() && sentToken && encoded != "" {
 		if err := rt.provider.ProcessResponse(ctx, scheme+" "+encoded); err != nil {
 			return nil, fmt.Errorf("verify final %s token: %w", scheme, err)
@@ -269,18 +266,19 @@ func (rt *negotiateRoundTripper) sendProtected(req *http.Request, data []byte, p
 		rt.invalidate()
 		return nil, err
 	}
-	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get(headerContentType))
+	mediaType, params, err := mime.ParseMediaType(resp.Header.Get(headerContentType))
 	if mediaType != "multipart/encrypted" {
-		_ = resp.Body.Close()
 		rt.invalidate()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			_ = resp.Body.Close()
 			return nil, errors.New("received an unprotected success response on a protected WinRM connection")
 		}
-		// Preserve the HTTP status. Unprotected error bodies cannot represent
-		// authenticated SOAP faults or establish a command's outcome.
-		resp.Body = http.NoBody
-		resp.ContentLength = 0
-		return resp, nil
+		return statusOnly(resp), nil
+	}
+	if err != nil || params["protocol"] != protocol || params["boundary"] != winrmBoundary {
+		_ = resp.Body.Close()
+		rt.invalidate()
+		return nil, errors.New("invalid encrypted WinRM response content type")
 	}
 	if err := rt.decryptResponse(resp, protocol); err != nil {
 		rt.invalidate()
@@ -289,31 +287,40 @@ func (rt *negotiateRoundTripper) sendProtected(req *http.Request, data []byte, p
 	return resp, nil
 }
 
+// An unauthenticated response can report an HTTP failure, but its body
+// cannot establish a SOAP fault or the outcome of an application request.
+func statusOnly(resp *http.Response) *http.Response {
+	_ = resp.Body.Close()
+	resp.Body = http.NoBody
+	resp.ContentLength = 0
+	resp.Header.Del("Content-Length")
+	return resp
+}
+
 func (rt *negotiateRoundTripper) decryptResponse(resp *http.Response, protocol string) error {
 	body, err := transport.ReadResponseBody(resp, transport.MaxWireResponseSize)
 	_ = resp.Body.Close()
 	if err != nil {
 		return fmt.Errorf("read encrypted response: %w", err)
 	}
-	_, params, err := mime.ParseMediaType(resp.Header.Get(headerContentType))
-	if err != nil || !strings.EqualFold(params["protocol"], protocol) || params["boundary"] != winrmBoundary {
-		return errors.New("invalid encrypted WinRM response content type")
-	}
-	payload, err := unwrapWinRMMultipart(body)
+	message, err := unwrapWinRMMultipart(body, protocol)
 	if err != nil {
 		return err
 	}
-	decrypted, err := rt.provider.Unwrap(payload)
+	decrypted, err := rt.provider.Unwrap(message.payload)
 	if err != nil {
 		return fmt.Errorf("decrypt response body: %w", err)
 	}
 	if len(decrypted) > transport.MaxEnvelopeSize {
 		return transport.ErrResponseTooLarge
 	}
+	if len(decrypted) != message.length {
+		return errors.New("decrypted WinRM response length does not match OriginalContent")
+	}
 	resp.Body = io.NopCloser(bytes.NewReader(decrypted))
 	resp.ContentLength = int64(len(decrypted))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(decrypted)))
-	resp.Header.Set(headerContentType, transport.ContentTypeSOAP)
+	resp.Header.Set(headerContentType, message.contentType)
 	return nil
 }
 
@@ -345,52 +352,4 @@ func (rt *negotiateRoundTripper) Close() error {
 	rt.conn = nil
 	rt.CloseIdleConnections()
 	return rt.provider.Close()
-}
-
-// MS-WSMV puts the binary data directly after the part header. A MIME
-// writer would insert an empty line that some WinRM servers reject.
-func wrapWinRMMultipart(encrypted []byte, originalLen int, protocol string) ([]byte, string) {
-	body := bytes.NewBuffer(make([]byte, 0, len(encrypted)+300))
-	fmt.Fprintf(body, "--%s\r\nContent-Type: %s\r\nOriginalContent: type=%s;Length=%d\r\n",
-		winrmBoundary, protocol, transport.ContentTypeSOAP, originalLen)
-	fmt.Fprintf(body, "--%s\r\nContent-Type: application/octet-stream\r\n", winrmBoundary)
-	body.Write(encrypted)
-	fmt.Fprintf(body, "--%s--\r\n", winrmBoundary)
-	contentType := fmt.Sprintf("multipart/encrypted;protocol=%q;boundary=%q", protocol, winrmBoundary)
-	return body.Bytes(), contentType
-}
-
-func unwrapWinRMMultipart(body []byte) ([]byte, error) {
-	line, rest, ok := bytes.Cut(body, []byte("\r\n"))
-	if !ok || !isWinRMBoundary(line) {
-		return nil, errors.New("encrypted WinRM response is missing its opening boundary")
-	}
-	metadataStart := len(rest)
-	for {
-		line, rest, ok = bytes.Cut(rest, []byte("\r\n"))
-		if !ok || metadataStart-len(rest) > 64<<10 {
-			return nil, errors.New("encrypted WinRM response is missing its binary part")
-		}
-		if isWinRMBoundary(line) {
-			break
-		}
-	}
-	line, data, ok := bytes.Cut(rest, []byte("\r\n"))
-	if !ok || !bytes.EqualFold(bytes.TrimSpace(line), []byte("Content-Type: application/octet-stream")) {
-		return nil, errors.New("invalid encrypted WinRM binary part header")
-	}
-	data = bytes.TrimPrefix(data, []byte("\r\n"))
-	data = bytes.TrimSuffix(data, []byte("\r\n"))
-	data, ok = bytes.CutSuffix(data, []byte(winrmBoundary+"--"))
-	if ok {
-		data, ok = bytes.CutSuffix(bytes.TrimRight(data, " \t"), []byte("--"))
-	}
-	if !ok {
-		return nil, errors.New("encrypted WinRM response is missing its closing boundary")
-	}
-	return data, nil
-}
-
-func isWinRMBoundary(line []byte) bool {
-	return bytes.HasPrefix(line, []byte("--")) && string(bytes.TrimSpace(line[2:])) == winrmBoundary
 }
