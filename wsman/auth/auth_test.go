@@ -1,7 +1,7 @@
 package auth
 
 import (
-	"encoding/base64"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,26 +19,11 @@ const (
 	missingUsernameCase = "missing_username"
 )
 
-// TestCredentials verifies Credentials struct.
-func TestCredentials(t *testing.T) {
-	const adminPassword = "secret"
-	const adminDomain = "DOMAIN"
-	creds := Credentials{
-		Username: testAdminUsername,
-		Password: adminPassword,
-		Domain:   adminDomain,
-	}
-
-	if creds.Username != testAdminUsername {
-		t.Errorf("Username = %q, want %q", creds.Username, testAdminUsername)
-	}
-	if creds.Password != adminPassword {
-		t.Errorf("Password = %q, want %q", creds.Password, adminPassword)
-	}
-	if creds.Domain != adminDomain {
-		t.Errorf("Domain = %q, want %q", creds.Domain, adminDomain)
-	}
-}
+var (
+	_ Authenticator = (*BasicAuth)(nil)
+	_ Authenticator = (*NTLMAuth)(nil)
+	_ Authenticator = (*NegotiateAuth)(nil)
+)
 
 // TestBasicAuth_Name verifies the auth scheme name.
 func TestBasicAuth_Name(t *testing.T) {
@@ -56,38 +41,12 @@ func TestBasicAuth_Transport(t *testing.T) {
 	}
 	auth := NewBasicAuth(creds)
 
-	// Create a test server that checks auth header
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authHeader := r.Header.Get(testAuthorizationHeader)
-		if authHeader == "" {
-			t.Error("missing Authorization header")
+		username, password, ok := r.BasicAuth()
+		if !ok || username != creds.Username || password != creds.Password {
+			t.Error("missing or incorrect Basic credentials")
 			w.WriteHeader(http.StatusUnauthorized)
-			return
 		}
-
-		if !strings.HasPrefix(authHeader, "Basic ") {
-			t.Errorf("expected Basic auth, got: %s", authHeader)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-
-		// Decode and verify credentials
-		encoded := strings.TrimPrefix(authHeader, "Basic ")
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil {
-			t.Errorf("failed to decode auth header: %v", err)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-
-		expected := transportUsername + ":" + transportPassword
-		if string(decoded) != expected {
-			t.Errorf("decoded credentials = %q, want %q", string(decoded), expected)
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-
-		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
 
@@ -107,38 +66,32 @@ func TestBasicAuth_Transport(t *testing.T) {
 	}
 }
 
-// TestNTLMAuth_Name verifies the auth scheme name.
-func TestNTLMAuth_Name(t *testing.T) {
-	auth := NewNTLMAuth(Credentials{})
-	if auth.Name() != testNTLMScheme {
-		t.Errorf("Name() = %q, want %q", auth.Name(), testNTLMScheme)
-	}
-}
-
-// TestNTLMAuth_Transport verifies NTLM transport is created.
+// NTLM must not retry a request when the server offers only Basic.
 func TestNTLMAuth_Transport(t *testing.T) {
-	creds := Credentials{
-		Username: transportUsername,
-		Password: transportPassword,
-		Domain:   "TESTDOMAIN",
-	}
-	auth := NewNTLMAuth(creds)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != testSOAPRequest || r.ProtoMajor != 1 {
+			t.Error("expected an HTTP/1.1 request with the original SOAP body")
+		}
+		if r.Header.Get(testAuthorizationHeader) != "" {
+			t.Error("sent credentials without an NTLM challenge")
+		}
+		w.Header().Set(testChallengeHeader, "Basic")
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
 
-	transport := auth.Transport(http.DefaultTransport)
-	if transport == nil {
-		t.Error("Transport returned nil")
+	auth := NewNTLMAuth(Credentials{Username: transportUsername, Password: transportPassword})
+	client := &http.Client{Transport: auth.Transport(server.Client().Transport)}
+	defer client.CloseIdleConnections()
+	resp, err := client.Post(server.URL, "application/soap+xml", strings.NewReader(testSOAPRequest))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Verify it's not the same as the base transport (it should be wrapped)
-	if transport == http.DefaultTransport {
-		t.Error("Transport should wrap the base transport")
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("status = %d, want 401", resp.StatusCode)
 	}
-}
-
-// TestAuthenticator_Interface verifies both auth types implement Authenticator.
-func TestAuthenticator_Interface(_ *testing.T) {
-	var _ Authenticator = NewBasicAuth(Credentials{})
-	var _ Authenticator = NewNTLMAuth(Credentials{})
 }
 
 func TestCredentials_Validate(t *testing.T) {

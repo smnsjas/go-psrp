@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -264,12 +265,117 @@ func TestNegotiateReauthenticatesOnReplacementConnection(t *testing.T) {
 	}
 }
 
+func BenchmarkWrapWinRMMultipart(b *testing.B) {
+	for _, size := range []int{1024, 64 << 10, 500 << 10} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			payload := make([]byte, size)
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				wrapWinRMMultipart(payload, size, winrmProtocol)
+			}
+		})
+	}
+}
+
+func TestNegotiateFailedProbeStopsBeforeSOAP(t *testing.T) {
+	for _, status := range []int{http.StatusNoContent, http.StatusBadRequest, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			provider := &MockSecurityProvider{}
+			calls := 0
+			base := &MockRoundTripper{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+				calls++
+				resp, err := negotiateHandshakeReply(t, req, calls, testNegotiateToken, true)
+				if calls == 2 {
+					resp.StatusCode = status
+					resp.Body = io.NopCloser(strings.NewReader("<fault/>"))
+				}
+				return resp, err
+			}}
+			rt := NewNegotiateAuth(provider).Transport(base)
+			req, _ := http.NewRequest(http.MethodPost, "http://example.test", strings.NewReader(testSOAPRequest))
+			resp, err := rt.RoundTrip(req)
+			if resp != nil {
+				defer func() { _ = resp.Body.Close() }()
+			}
+			if calls != 2 || provider.Wraps != 0 || provider.Complete() {
+				t.Fatalf("failed probe allowed authentication or delivery (calls=%d wraps=%d)", calls, provider.Wraps)
+			}
+			if status == http.StatusNoContent {
+				if err == nil {
+					t.Fatal("unexpected success status accepted")
+				}
+			} else if err != nil || resp == nil || resp.StatusCode != status || resp.Body != http.NoBody {
+				t.Fatalf("expected only HTTP status %d, got %v, %v", status, resp, err)
+			}
+		})
+	}
+}
+
+// MS-WSMV 2.2.9.1 places the binary field immediately after the tab-prefixed header.
+func TestWinRMMultipartWireFormat(t *testing.T) {
+	const payload = "\x10\x00\x00\x00sealed\r\n"
+	for _, protocol := range []string{winrmProtocol, winrmKerberosProtocol} {
+		want := "--Encrypted Boundary\r\n\tContent-Type: " + protocol + "\r\n" +
+			"\tOriginalContent: type=application/soap+xml;charset=UTF-8;Length=6\r\n" +
+			"--Encrypted Boundary\r\n\tContent-Type: application/octet-stream\r\n" +
+			payload + "--Encrypted Boundary--\r\n"
+		body, contentType := wrapWinRMMultipart([]byte(payload), 6, protocol)
+		if string(body) != want || contentType != "multipart/encrypted;protocol=\""+protocol+"\";boundary=\"Encrypted Boundary\"" {
+			t.Errorf("unexpected WinRM framing for %s: %q, %q", protocol, contentType, body)
+		}
+	}
+}
+
 func TestUnwrapWinRMMultipartAcceptsWinRMBoundarySpacing(t *testing.T) {
-	const body = "-- Encrypted Boundary\r\n\tOriginalContent: type=application/soap+xml;Length=7\r\n" +
-		"-- Encrypted Boundary\r\n\tContent-Type: application/octet-stream\r\nsealed\r\n-- Encrypted Boundary--\r\n"
-	payload, err := unwrapWinRMMultipart([]byte(body))
-	if err != nil || string(payload) != "sealed\r\n" {
-		t.Fatalf("unwrap payload = %q, %v", payload, err)
+	// MS-WSMV 4.5 shows a space between the dashes and the boundary.
+	const body = "-- Encrypted Boundary\r\n\tOriginalContent: type=application/soap+xml;charset=UTF-16;Length=10\r\n" +
+		"\tContent-Type: application/HTTP-SPNEGO-session-encrypted\r\n" +
+		"-- Encrypted Boundary\r\n\tContent-Type: application/octet-stream\r\n\r\nsealed\r\n-- Encrypted Boundary--\r\n"
+	msg, err := unwrapWinRMMultipart([]byte(body), winrmKerberosProtocol)
+	if err != nil || string(msg.payload) != "\r\nsealed\r\n" || msg.length != 10 || msg.contentType != soapUTF16 {
+		t.Fatalf("unwrap = %+v, %v", msg, err)
+	}
+}
+
+func TestNegotiateRejectsInvalidProtectedResponse(t *testing.T) {
+	const length = "Length=8"
+	const wire = "--Encrypted Boundary\r\n\tContent-Type: application/HTTP-SPNEGO-session-encrypted\r\n" +
+		"\tOriginalContent: type=application/soap+xml;charset=UTF-8;Length=8\r\n" +
+		"--Encrypted Boundary\r\n\tContent-Type: application/octet-stream\r\n<reply/>--Encrypted Boundary--\r\n"
+	const contentType = "multipart/encrypted;protocol=\"application/HTTP-SPNEGO-session-encrypted\";boundary=\"Encrypted Boundary\""
+	for _, tc := range []struct {
+		name, from, to string
+		unwraps        int
+	}{
+		{"inner protocol", winrmProtocol, winrmKerberosProtocol, 0},
+		{"missing metadata", "OriginalContent:", "Other:", 0},
+		{"not SOAP", "application/soap+xml", "text/plain", 0},
+		{"charset", "UTF-8", "ASCII", 0},
+		{"negative length", length, "Length=-1", 0},
+		{"duplicate length", length, "Length=8;Length=9", 0},
+		{"oversized", length, "Length=" + strconv.Itoa(transport.MaxEnvelopeSize+1), 0},
+		{"wrong length", length, "Length=7", 1},
+		{"binary header", "application/octet-stream", "application/xml", 0},
+		{"truncated", "Boundary--", "Boundary", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &MockSecurityProvider{CompleteState: true}
+			base := &MockRoundTripper{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+				_ = req.Body.Close()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{testContentTypeHeader: {contentType}},
+					Body:       io.NopCloser(strings.NewReader(strings.Replace(wire, tc.from, tc.to, 1))),
+				}, nil
+			}}
+			rt := NewNegotiateAuth(provider).Transport(base)
+			req, _ := http.NewRequest(http.MethodPost, "http://example.test", strings.NewReader(testSOAPRequest))
+			_, err := rt.RoundTrip(req)
+			if err == nil || provider.Complete() || provider.Unwraps != tc.unwraps {
+				t.Fatalf("error = %v, complete = %t, unwraps = %d", err, provider.Complete(), provider.Unwraps)
+			}
+		})
 	}
 }
 

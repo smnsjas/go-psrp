@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"io"
+	"net/http"
 	"testing"
 	"time"
 
@@ -170,6 +172,7 @@ func TestPureKerberosWinRMResponse(t *testing.T) {
 		return layer
 	}
 	receiver := PureKerberosProvider{layer: session(true)}
+	rt := negotiateRoundTripper{provider: &receiver}
 	sender := session(false)
 	for _, body := range [][]byte{[]byte("<first/>"), []byte("<second/>")} {
 		token, err := sender.Wrap(body)
@@ -177,7 +180,16 @@ func TestPureKerberosWinRMResponse(t *testing.T) {
 			t.Fatal(err)
 		}
 		message := append(binary.LittleEndian.AppendUint32(nil, testKerberosHeaderLen), token...)
-		got, err := receiver.Unwrap(message)
+		wire, ct := wrapWinRMMultipart(message, len(body), winrmProtocol)
+		resp := &http.Response{
+			Header: http.Header{testContentTypeHeader: {ct}},
+			Body:   io.NopCloser(bytes.NewReader(wire)),
+		}
+		if err := rt.decryptResponse(resp, winrmProtocol); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
 		if err != nil || !bytes.Equal(got, body) {
 			t.Fatalf("unwrapped %q, want %q, err=%v", got, body, err)
 		}

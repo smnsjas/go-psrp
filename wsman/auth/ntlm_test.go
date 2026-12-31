@@ -29,25 +29,6 @@ func TestNTLMAuth_Name_WithCBT(t *testing.T) {
 	}
 }
 
-func TestNTLMAuth_Transport_ReturnsRoundTripper(t *testing.T) {
-	creds := Credentials{
-		Username: testUsername,
-		Password: testPassword,
-	}
-
-	auth := NewNTLMAuth(creds)
-	base := &MockRoundTripper{
-		RoundTripFunc: func(req *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: 200}, nil
-		},
-	}
-
-	rt := auth.Transport(base)
-	if rt == nil {
-		t.Error("Transport() returned nil")
-	}
-}
-
 func TestNTLMAuth_WithCBT_Option(t *testing.T) {
 	creds := Credentials{}
 
