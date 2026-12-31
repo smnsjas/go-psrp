@@ -11,6 +11,11 @@ import (
 	"github.com/smnsjas/go-psrp/wsman"
 )
 
+const (
+	inputStream  = "stdin"
+	promptStream = "pr"
+)
+
 // WSManTransport bridges a WSMan command to go-psrpcore's io.ReadWriter.
 type WSManTransport struct {
 	mu      sync.Mutex
@@ -79,7 +84,7 @@ func (t *WSManTransport) WriteContext(ctx context.Context, p []byte) (int, error
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := client.Send(ctx, epr, id, "stdin", p); err != nil {
+	if err := client.Send(ctx, epr, id, inputStream, p); err != nil {
 		return 0, fmt.Errorf("wsman send: %w", err)
 	}
 	return len(p), nil
@@ -218,18 +223,24 @@ func (t *WSManTransport) SendPipelineDataBatch(id uuid.UUID, data [][]byte) erro
 
 // SendPipelineDataContext implements the core multiplexed transport.
 func (t *WSManTransport) SendPipelineDataContext(ctx context.Context, id uuid.UUID, data []byte) error {
-	return t.send(ctx, id, [][]byte{data}, false)
+	return t.send(ctx, id, inputStream, [][]byte{data})
 }
 
 // SendPipelineDataBatchContext preserves fragment order within the batch.
 func (t *WSManTransport) SendPipelineDataBatchContext(ctx context.Context, id uuid.UUID, data [][]byte) error {
+	return t.send(ctx, id, inputStream, data)
+}
+
+// SendHostResponse uses the prompt response stream for every fragment of a
+// host reply. Pool replies omit CommandId (MS-PSRP 3.1.5.3.5).
+func (t *WSManTransport) SendHostResponse(ctx context.Context, id uuid.UUID, data [][]byte) error {
+	return t.send(ctx, id, promptStream, data)
+}
+
+func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, data [][]byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	return t.send(ctx, id, data, true)
-}
-
-func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, data [][]byte, batch bool) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -239,22 +250,33 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, data [][]byte, 
 	if client == nil {
 		return fmt.Errorf("transport not configured")
 	}
+	var cmd string
+	var err error
+	if id != uuid.Nil || stream != promptStream {
+		cmd, err = t.commandForPipeline(id)
+		if err != nil {
+			return err
+		}
+	}
+	if len(data) == 1 {
+		err = client.Send(ctx, epr, cmd, stream, data[0])
+	} else {
+		err = client.SendMulti(ctx, epr, cmd, stream, data)
+	}
+	if err != nil {
+		return fmt.Errorf("wsman send %s: %w", stream, err)
+	}
+	return nil
+}
+
+func (t *WSManTransport) commandForPipeline(id uuid.UUID) (string, error) {
 	v, ok := t.pipelineIDs.Load(id)
 	if !ok {
-		return fmt.Errorf("unknown pipeline %s: not registered", id)
+		return "", fmt.Errorf("unknown pipeline %s: not registered", id)
 	}
 	cmd, ok := v.(string)
 	if !ok || cmd == "" {
-		return fmt.Errorf("invalid command ID for pipeline %s", id)
+		return "", fmt.Errorf("invalid command ID for pipeline %s", id)
 	}
-	var err error
-	if batch {
-		err = client.SendMulti(ctx, epr, cmd, "stdin", data)
-	} else {
-		err = client.Send(ctx, epr, cmd, "stdin", data[0])
-	}
-	if err != nil {
-		return fmt.Errorf("wsman send pipeline data: %w", err)
-	}
-	return nil
+	return cmd, nil
 }

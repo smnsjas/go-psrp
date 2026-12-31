@@ -9,7 +9,7 @@ require (
 	github.com/go-krb5/krb5 v0.1.1-0.20261229035553-41926696f055
 	github.com/google/uuid v1.6.0
 	github.com/smnsjas/go-ntlm-cbt v0.0.0-20260108200318-21a2243a4ddc
-	github.com/smnsjas/go-psrpcore v0.1.1-0.20261230033041-2d185b36f232
+	github.com/smnsjas/go-psrpcore v0.1.1-0.20261231000048-b8d6d699e0d8
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 )

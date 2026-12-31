@@ -60,49 +60,28 @@ func TestRedactingHandler(t *testing.T) {
 			h := NewRedactingHandler(slog.NewJSONHandler(&buf, nil))
 			logger := slog.New(h)
 
-			// Log with attributes
-			args := make([]any, len(tt.attrs))
-			for i, a := range tt.attrs {
-				args[i] = a
-			}
-			logger.Info("test message", args...)
+			logger.LogAttrs(t.Context(), slog.LevelInfo, "test message", tt.attrs...)
 
-			// Parse result
 			var result map[string]any
 			if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
-				t.Fatalf("failed to parse log output: %v", err)
+				t.Fatal(err)
 			}
-
-			// Verify expectations
-			for k, v := range tt.expected {
-				parts := strings.Split(k, ".")
-				var val any = result
-				var found bool
-
-				// Traverse json map to find key
-				for i, part := range parts {
-					m, ok := val.(map[string]any)
-					if !ok {
-						break
-					}
-					val, ok = m[part]
-					if !ok {
-						break
-					}
-					if i == len(parts)-1 {
-						found = true
-					}
-				}
-
-				if !found {
-					t.Errorf("key %s not found in output", k)
-					continue
-				}
-
-				if val != v {
-					t.Errorf("key %s: got %v, want %v", k, val, v)
+			for path, want := range tt.expected {
+				if got := logValue(result, path); got != want {
+					t.Errorf("%s = %v, want %q", path, got, want)
 				}
 			}
 		})
 	}
+}
+
+func logValue(value any, path string) any {
+	for key := range strings.SplitSeq(path, ".") {
+		group, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		value = group[key]
+	}
+	return value
 }

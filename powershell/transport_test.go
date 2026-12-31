@@ -7,12 +7,41 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/wsman"
+	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
-// reused mockWSManClientForPool from runspace_test.go?
-// No, runspace_test.go is same package "powershell".
-// So mockWSManClientForPool is available if it's in runspace_test.go.
-// Step 622 showed it is there.
+func TestWSManHostResponseRouting(t *testing.T) {
+	const commandID = "server-command-id"
+	const wantReplyStream = "pr"
+	poolID, pipelineID := uuid.New(), uuid.New()
+	var stream, command string
+	client := &mockTransportClient{
+		sendFunc: func(_ context.Context, _ *wsman.EndpointReference, id, name string, _ []byte) error {
+			stream, command = name, id
+			return nil
+		},
+	}
+	transport := NewWSManTransport(client, &wsman.EndpointReference{}, "")
+	transport.RegisterPipeline(pipelineID, commandID)
+	pool := runspace.New(transport, poolID)
+	for _, tc := range []struct {
+		msg             *messages.Message
+		stream, command string
+	}{
+		{messages.NewRunspaceHostResponse(poolID, nil), wantReplyStream, ""},
+		{messages.NewPipelineHostResponse(poolID, pipelineID, nil), wantReplyStream, commandID},
+		{messages.NewPipelineInput(poolID, pipelineID, nil), inputStream, commandID},
+	} {
+		stream, command = "", ""
+		if err := pool.SendMessage(t.Context(), tc.msg); err != nil {
+			t.Fatal(err)
+		}
+		if stream != tc.stream || command != tc.command {
+			t.Errorf("%v sent on %q with CommandId %q, want %q and %q", tc.msg.Type, stream, command, tc.stream, tc.command)
+		}
+	}
+}
 
 // TestWSManTransport_Configure verifies Configure updates EPR and CommandID.
 func TestWSManTransport_Configure(t *testing.T) {

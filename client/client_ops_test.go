@@ -31,9 +31,9 @@ func TestClient_Execute_Mock(t *testing.T) {
 			name:   "Success_StringOutput",
 			script: "Get-Date",
 			setupMessages: func(t *testing.T, w io.Writer) {
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateRunning, nil)
+				sendState(t, w, messages.PipelineStateRunning)
 				sendOutput(t, w, "ResultData")
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+				sendState(t, w, messages.PipelineStateCompleted)
 			},
 			wantOutput: []interface{}{"ResultData"},
 		},
@@ -41,9 +41,9 @@ func TestClient_Execute_Mock(t *testing.T) {
 			name:   "Success_IntOutput",
 			script: "1+1",
 			setupMessages: func(t *testing.T, w io.Writer) {
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateRunning, nil)
+				sendState(t, w, messages.PipelineStateRunning)
 				sendOutput(t, w, int32(2))
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+				sendState(t, w, messages.PipelineStateCompleted)
 			},
 			// json unmarshal used by clixml might return float64 or int depending on flexible decoder
 			// But internal decoder uses int32 for I32.
@@ -53,9 +53,9 @@ func TestClient_Execute_Mock(t *testing.T) {
 			name:   "Failure_PipelineFailed",
 			script: "Throw 'Error'",
 			setupMessages: func(t *testing.T, w io.Writer) {
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateRunning, nil)
+				sendState(t, w, messages.PipelineStateRunning)
 				// Failed state (5)
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateFailed, nil)
+				sendState(t, w, messages.PipelineStateFailed)
 			},
 			wantErrMsg: "pipeline failed",
 		},
@@ -63,10 +63,10 @@ func TestClient_Execute_Mock(t *testing.T) {
 			name:   "Success_MultipleOutputs",
 			script: "1,2",
 			setupMessages: func(t *testing.T, w io.Writer) {
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateRunning, nil)
+				sendState(t, w, messages.PipelineStateRunning)
 				sendOutput(t, w, int32(1))
 				sendOutput(t, w, int32(2))
-				sendState(t, w, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+				sendState(t, w, messages.PipelineStateCompleted)
 			},
 			wantOutput: []interface{}{int32(1), int32(2)},
 		},
@@ -210,32 +210,16 @@ func makeFragment(blob []byte) []byte {
 	return encoded
 }
 
-func sendState(t *testing.T, w io.Writer, _ messages.RunspacePoolState, pState messages.PipelineState, _ error) {
-	// For unit tests, go-psrpcore supports sending a simple int32 as the state
-	// See pipeline.go HandleMessage for MessageTypePipelineState
-
-	val := int32(pState)
-
-	ser := serialization.NewSerializer()
-	objBytes, serErr := ser.Serialize(val)
-	if serErr != nil {
-		t.Fatalf("serialize state: %v", serErr)
-	}
-
-	msg := &messages.Message{
-		Destination: messages.DestinationClient,
-		Type:        messages.MessageTypePipelineState,
-		RunspaceID:  uuid.New(), // Dummy
-		PipelineID:  uuid.New(), // Dummy
-		Data:        objBytes,
-	}
-
-	sendMsg(t, w, msg)
+func sendState(t *testing.T, w io.Writer, state messages.PipelineState) {
+	t.Helper()
+	sendMsg(t, w, messages.NewPipelineState(uuid.Nil, uuid.Nil, state, nil))
 }
 
-func sendOutput(t *testing.T, w io.Writer, data interface{}) {
+func sendOutput(t *testing.T, w io.Writer, data any) {
+	t.Helper()
 	ser := serialization.NewSerializer()
-	objBytes, err := ser.Serialize(data)
+	defer ser.Close()
+	objBytes, err := ser.SerializeRaw(data)
 	if err != nil {
 		t.Fatalf("serialize output: %v", err)
 	}
@@ -261,7 +245,7 @@ func sendMsg(t *testing.T, w io.Writer, msg *messages.Message) {
 		msg.PipelineID = fixture.id
 		msg.RunspaceID = uuid.Nil
 	}
-	blob, err := msg.Encode() // Use Encode() which returns ([]byte, error)
+	blob, err := msg.Encode()
 	if err != nil {
 		t.Fatalf("encode message: %v", err)
 	}

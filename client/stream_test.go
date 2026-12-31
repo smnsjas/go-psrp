@@ -87,7 +87,7 @@ func TestExecuteStream_Streaming(t *testing.T) {
 		sendOutput(t, pipelineFixture{pw, stream.pipeline.ID()}, int32(2))
 
 		// 4. Complete
-		sendState(t, pipelineFixture{pw, stream.pipeline.ID()}, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+		sendState(t, pipelineFixture{pw, stream.pipeline.ID()}, messages.PipelineStateCompleted)
 	}()
 
 	// Verify we got the first output
