@@ -53,6 +53,9 @@ const DefaultMaxStreamsPerSend = 100
 // element (tag names, attributes, CommandId UUID, whitespace).
 const streamOverhead = 150
 
+// Estimated space for the opening and closing rsp:Send tags.
+const sendWrapOverhead = 100
+
 const (
 	shellStreamStdout      = "stdout"
 	shellStreamStderr      = "stderr"
@@ -233,35 +236,8 @@ func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID,
 
 // Send sends data to a command's input stream.
 func (c *Client) Send(ctx context.Context, epr *EndpointReference, commandID, stream string, data []byte) error {
-	encoded := base64.StdEncoding.EncodeToString(data)
-
-	env := c.newRequest(ActionSend).
-		WithResourceURI(epr.ResourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithShellNamespace()
-
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
-
-	var streamNode string
-	stream = xmlText(stream)
-	if commandID != "" {
-		streamNode = `<rsp:Stream Name="` + stream + `" CommandId="` + xmlText(commandID) + `">` + encoded + `</rsp:Stream>`
-	} else {
-		streamNode = `<rsp:Stream Name="` + stream + `">` + encoded + `</rsp:Stream>`
-	}
-
-	env.WithBody([]byte(`<rsp:Send xmlns:rsp="` + NsShell + `">
-  ` + streamNode + `
-</rsp:Send>`))
-
-	_, err := c.sendEnvelope(ctx, env)
-	if err != nil {
-		return fmt.Errorf("send: %w", err)
-	}
-
-	return nil
+	size := sendWrapOverhead + streamOverhead + base64.StdEncoding.EncodedLen(len(data))
+	return c.sendStreamBatch(ctx, epr, commandID, stream, [][]byte{data}, size)
 }
 
 // SendMulti sends multiple data slices to a command's input stream.
@@ -293,16 +269,7 @@ func (c *Client) SendMulti(ctx context.Context, epr *EndpointReference,
 		maxStreams = DefaultMaxStreamsPerSend
 	}
 
-	// sendWrapOverhead accounts for the <rsp:Send> open/close tags.
-	const sendWrapOverhead = 100
-
-	var batch [][]byte
-	// Pre-allocate batch capacity to avoid resizing
-	batchCap := len(dataSlices)
-	if maxStreams < batchCap {
-		batchCap = maxStreams
-	}
-	batch = make([][]byte, 0, batchCap)
+	batch := make([][]byte, 0, min(len(dataSlices), maxStreams))
 	batchSize := sendWrapOverhead
 
 	for _, data := range dataSlices {
@@ -353,31 +320,25 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 		env.WithSelector(s.Name, s.Value)
 	}
 
-	var body strings.Builder
-	body.Grow(estimatedSize) // Pre-allocate estimated capacity
-	body.WriteString(`<rsp:Send xmlns:rsp="` + NsShell + `">`)
-	stream = xmlText(stream)
-	commandID = xmlText(commandID)
+	// All fragments in a batch target the same command and stream. Build
+	// the opening tag once and append each whole fragment directly to the XML.
+	open := `<rsp:Stream Name="` + xmlText(stream) + `"`
+	if commandID != "" {
+		open += ` CommandId="` + xmlText(commandID) + `"`
+	}
+	open += ">"
+	body := make([]byte, 0, estimatedSize)
+	body = append(body, `<rsp:Send xmlns:rsp="`+NsShell+`">`...)
 	for _, data := range dataSlices {
-		encoded := base64.StdEncoding.EncodeToString(data)
-		body.WriteString("\n  ")
-		if commandID != "" {
-			body.WriteString(`<rsp:Stream Name="` + stream + `" CommandId="` + commandID + `">`)
-		} else {
-			body.WriteString(`<rsp:Stream Name="` + stream + `">`)
-		}
-		body.WriteString(encoded)
-		body.WriteString(`</rsp:Stream>`)
+		body = append(body, "\n  "...)
+		body = append(body, open...)
+		body = base64.StdEncoding.AppendEncode(body, data)
+		body = append(body, "</rsp:Stream>"...)
 	}
-	body.WriteString("\n</rsp:Send>")
-
-	env.WithBody([]byte(body.String()))
-
-	_, err := c.sendEnvelope(ctx, env)
-	if err != nil {
-		return fmt.Errorf("send multi: %w", err)
+	body = append(body, "\n</rsp:Send>"...)
+	if _, err := c.sendEnvelope(ctx, env.WithBody(body)); err != nil {
+		return fmt.Errorf("send: %w", err)
 	}
-
 	return nil
 }
 
@@ -420,17 +381,25 @@ func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID 
 		return nil, fmt.Errorf("receive: %w", err)
 	}
 
+	return resp.result(commandID)
+}
+
+// Reject a conflicting target before exposing any output or exit status.
+// Some providers omit CommandId, so only compare explicit IDs.
+func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
+	if id := resp.CommandState.CommandID; id != "" && id != commandID {
+		return nil, errors.New("receive: command state belongs to another command")
+	}
 	result := &ReceiveResult{CommandState: resp.CommandState.State}
 	var decodeErrors []error
 	for _, stream := range resp.Streams {
+		if stream.CommandID != "" && stream.CommandID != commandID {
+			return nil, errors.New("receive: stream belongs to another command")
+		}
 		decoded, err := base64.StdEncoding.DecodeString(stream.Content)
 		if err != nil {
-			streamCommandID := stream.CommandID
-			if streamCommandID == "" {
-				streamCommandID = commandID
-			}
 			decodeErrors = append(decodeErrors, &StreamDecodeError{
-				Stream: stream.Name, CommandID: streamCommandID, Err: err,
+				Stream: stream.Name, CommandID: commandID, Err: err,
 			})
 			continue
 		}
@@ -563,8 +532,9 @@ type receiveResponse struct {
 		Content   string `xml:",chardata"`
 	} `xml:"Stream"`
 	CommandState struct {
-		State    string `xml:"State,attr"`
-		ExitCode *int   `xml:"ExitCode"`
+		CommandID string `xml:"CommandId,attr"`
+		State     string `xml:"State,attr"`
+		ExitCode  *int   `xml:"ExitCode"`
 	} `xml:"CommandState"`
 }
 

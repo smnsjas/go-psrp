@@ -132,7 +132,7 @@ func newTransferTestClient(t *testing.T, outputs [][]any) (*Client, *int) {
 				for _, value := range data {
 					sendOutput(t, pipelineFixture{writer, pl.ID()}, value)
 				}
-				sendState(t, pipelineFixture{writer, pl.ID()}, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+				sendState(t, pipelineFixture{writer, pl.ID()}, messages.PipelineStateCompleted)
 			}()
 			return reader, func() { _ = reader.Close() }, nil
 		},

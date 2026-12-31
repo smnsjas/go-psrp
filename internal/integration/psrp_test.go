@@ -114,21 +114,7 @@ func (m *MockPSRPTransport) generateResponse(msg *messages.Message) {
 
 // queuePipelineStateResponse adds a PIPELINE_STATE response.
 func (m *MockPSRPTransport) queuePipelineStateResponse(pipelineID uuid.UUID, state messages.PipelineState) {
-	// State data as CLIXML - just the state integer
-	stateData := []byte(fmt.Sprintf(
-		`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">`+
-			`<Obj RefId="0"><MS><I32 N="PipelineState">%d</I32></MS></Obj></Objs>`,
-		state))
-
-	msg := &messages.Message{
-		Destination: messages.DestinationClient,
-		Type:        messages.MessageTypePipelineState,
-		RunspaceID:  m.poolID,
-		PipelineID:  pipelineID,
-		Data:        stateData,
-	}
-
-	m.queueMessage(msg)
+	m.queueMessage(messages.NewPipelineState(m.poolID, pipelineID, state, nil))
 }
 
 // queuePipelineOutputResponse adds a PIPELINE_OUTPUT response with mock data.
@@ -171,19 +157,7 @@ func (m *MockPSRPTransport) queueSessionCapabilityResponse() {
 
 // queueRunspacePoolStateResponse adds a RUNSPACEPOOL_STATE (Opened) response.
 func (m *MockPSRPTransport) queueRunspacePoolStateResponse() {
-	// State = 2 (Opened) per MS-PSRP 2.2.2.2
-	stateData := []byte(`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">` +
-		`<I32>2</I32></Objs>`)
-
-	msg := &messages.Message{
-		Destination: messages.DestinationClient,
-		Type:        messages.MessageTypeRunspacePoolState,
-		RunspaceID:  m.poolID,
-		PipelineID:  uuid.Nil,
-		Data:        stateData,
-	}
-
-	m.queueMessage(msg)
+	m.queueMessage(messages.NewRunspacePoolStateMessage(m.poolID, messages.RunspacePoolStateOpened, nil))
 }
 
 // queueMessage encodes and queues a PSRP message as fragments.
@@ -210,10 +184,7 @@ func (m *MockPSRPTransport) queueMessage(msg *messages.Message) {
 	m.readBuf.Write(fragBytes)
 }
 
-// TestMockTransport_ImplementsReadWriter verifies interface compliance.
-func TestMockTransport_ImplementsReadWriter(_ *testing.T) {
-	var _ io.ReadWriter = (*MockPSRPTransport)(nil)
-}
+var _ io.ReadWriter = (*MockPSRPTransport)(nil)
 
 // TestPSRPCore_PoolCreation tests creating a Pool with mock transport.
 func TestPSRPCore_PoolCreation(t *testing.T) {

@@ -178,7 +178,7 @@ func TestClient_Receive(t *testing.T) {
 
 	client := NewClient(server.URL, transport.NewHTTPTransport())
 
-	result, err := client.Receive(context.Background(), dummyEPR(), "command-id")
+	result, err := client.Receive(t.Context(), dummyEPR(), "cmd-id")
 	if err != nil {
 		t.Fatalf("Receive failed: %v", err)
 	}
@@ -257,8 +257,31 @@ func TestClient_Delete(t *testing.T) {
 	}
 }
 
-// Suppress unused import warning for xml package.
-var _ = xml.Name{}
+func TestReceiveRejectsWrongCommand(t *testing.T) {
+	const wrongStream = `<Stream Name="stdout" CommandId="other">YQ==</Stream>`
+	const target = "expected"
+	for _, tc := range []struct {
+		name, command, body string
+	}{
+		{"stream", target, wrongStream},
+		{"state", target, `<CommandState CommandId="other" State="Done"><ExitCode>0</ExitCode></CommandState>`},
+		{"pool", "", wrongStream},
+		{"mixed", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><Stream Name="stderr" CommandId="other">Yg==</Stream>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+					<Body><ReceiveResponse xmlns="`+NsShell+`">`+tc.body+`</ReceiveResponse></Body></Envelope>`)
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, transport.NewHTTPTransport())
+			result, err := client.Receive(t.Context(), dummyEPR(), tc.command)
+			if err == nil || result != nil {
+				t.Fatalf("unexpected command accepted: result=%v error=%v", result, err)
+			}
+		})
+	}
+}
 
 func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">

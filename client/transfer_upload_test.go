@@ -155,7 +155,7 @@ func (f *uploadFixture) prepare(ctx context.Context, p *pipeline.Pipeline, _ str
 		if step.result != nil {
 			sendOutput(f.t, writer, step.result)
 		}
-		sendState(f.t, writer, messages.RunspacePoolStateOpened, messages.PipelineStateCompleted, nil)
+		sendState(f.t, writer, messages.PipelineStateCompleted)
 	}
 	return &uploadFixtureReply{ctx: ctx, endInput: f.eof, queue: queue}, func() {}, nil
 }
