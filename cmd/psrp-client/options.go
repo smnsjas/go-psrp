@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -183,18 +184,31 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.StringVar(&o.logFile, "logfile", "", "Write logs to file (in addition to stderr unless -quiet)")
 	flags.StringVar(&o.logFormat, "logformat", "text", "Log output format: text or json")
 	flags.BoolVar(&o.quiet, "quiet", false, "Suppress stderr logging (only log to file)")
-	flags.IntVar(&o.logRotateMaxSize, "logrotate-max-size", 10, "Max size per log file in MB")
-	flags.IntVar(&o.logRotateMaxFiles, "logrotate-max-files", 5, "Max log backups to keep")
+	flags.IntVar(&o.logRotateMaxSize, "logrotate-max-size", 10, "Max size per log file in MiB (must be positive)")
+	flags.IntVar(&o.logRotateMaxFiles, "logrotate-max-files", 5, "Max log backups to keep (zero keeps only the active file)")
 }
 
 func (o *options) validate() int {
 	for _, check := range []func() int{
-		o.validateRetry, o.validateTransportOptions, o.validateSubscription, o.validateConnection, o.validateSession, o.validateInputs,
-		o.validateCommands, o.validateAsync, o.validateModes, o.validateTransfer,
+		o.validateLogging, o.validateRetry, o.validateTransportOptions, o.validateSubscription, o.validateConnection,
+		o.validateSession, o.validateInputs, o.validateCommands, o.validateAsync, o.validateModes, o.validateTransfer,
 	} {
 		if status := check(); status != 0 {
 			return status
 		}
+	}
+	return 0
+}
+
+func (o *options) validateLogging() int {
+	if o.logRotateMaxSize <= 0 || int64(o.logRotateMaxSize) > math.MaxInt64/(1024*1024) || o.logRotateMaxFiles < 0 {
+		fmt.Fprintln(os.Stderr, "Invalid log rotation settings: size must be positive and backup count nonnegative")
+		return 2
+	}
+	o.logLevel = strings.ToLower(o.logLevel)
+	if _, ok := logLevels[o.logLevel]; o.logLevel != "" && !ok {
+		fmt.Fprintln(os.Stderr, "Invalid log level: use debug, info, warn or error")
+		return 2
 	}
 	return 0
 }

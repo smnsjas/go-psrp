@@ -8,6 +8,14 @@ import (
 	"testing"
 )
 
+const testUser = "alice"
+
+type logDetails struct{}
+
+func (logDetails) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("user", testUser), slog.String("token", "synthetic"))
+}
+
 func TestRedactingHandler(t *testing.T) {
 	const wantRedacted = "[REDACTED]"
 	tests := []struct {
@@ -38,6 +46,11 @@ func TestRedactingHandler(t *testing.T) {
 				"UserPassword": wantRedacted,
 				"AUTH_KEY":     wantRedacted,
 			},
+		},
+		{
+			name:     "deferred group",
+			attrs:    []slog.Attr{slog.Any("details", logDetails{})},
+			expected: map[string]string{"details.user": testUser, "details.token": wantRedacted},
 		},
 		{
 			name: "nested groups are redacted",
@@ -84,4 +97,17 @@ func logValue(value any, path string) any {
 		value = group[key]
 	}
 	return value
+}
+
+func TestRedactingHandlerBoundGroup(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(NewRedactingHandler(slog.NewJSONHandler(&buf, nil)))
+	logger.WithGroup("request").With("details", logDetails{}).Info("bound")
+	var result map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if logValue(result, "request.details.token") != "[REDACTED]" || logValue(result, "request.details.user") != testUser {
+		t.Error("bound group did not redact only the sensitive field")
+	}
 }

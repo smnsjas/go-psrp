@@ -43,6 +43,9 @@ func TestCLITransferHelp(t *testing.T) {
 
 func TestCLIRejectsInvalidSettingsBeforeConnection(t *testing.T) {
 	const (
+		retentionFlag    = "-logrotate-max-files"
+		levelFlag        = "-loglevel"
+		rotationUsage    = "Invalid log rotation"
 		wsmanRequired    = "require WSMan"
 		dateScript       = "Get-Date"
 		copySpec         = `./local=>C:\Temp\file`
@@ -58,6 +61,10 @@ func TestCLIRejectsInvalidSettingsBeforeConnection(t *testing.T) {
 		args []string
 		want string
 	}{
+		{"nonpositive log size", []string{"-logrotate-max-size", "0"}, rotationUsage},
+		{"negative log retention", []string{retentionFlag, "-1"}, rotationUsage},
+		{"no log backups", []string{retentionFlag, "0", levelFlag, "WARN"}, missingServer},
+		{"invalid log level", []string{levelFlag, "nonsense"}, "Invalid log level"},
 		{"unrecognized argument", []string{"stray", scriptFlag, dateScript}, "positional arguments"},
 		{"ignored save", []string{saveSessionFlag, stateFile, scriptFlag, dateScript}, "-save-session requires"},
 		{"disconnect and save", []string{"-disconnect", saveSessionFlag, stateFile, scriptFlag, dateScript}, missingServer},
