@@ -22,55 +22,32 @@ type EnumerateShell struct {
 	Owner       string
 }
 
-// enumerateResponse is for parsing WSMan Enumerate response.
-type enumerateResponse struct {
-	XMLName xml.Name `xml:"Envelope"`
-	Body    struct {
-		EnumerateResponse *struct {
-			Items struct {
-				Shells []struct {
-					ShellID          []string `xml:"ShellId"`
-					ResourceURI      []string `xml:"ResourceUri"`
-					ResourceURIUpper []string `xml:"ResourceURI"`
-					Name             string   `xml:"Name"`
-					State            []string `xml:"State"`
-					Owner            []string `xml:"Owner"`
-				} `xml:"Shell"`
-			} `xml:"Items"`
-		} `xml:"EnumerateResponse"`
-	} `xml:"Body"`
+type shellItem struct {
+	ShellID          []string `xml:"ShellId"`
+	ResourceURI      []string `xml:"ResourceUri"`
+	ResourceURIUpper []string `xml:"ResourceURI"`
+	Name             string   `xml:"Name"`
+	State            []string `xml:"State"`
+	Owner            []string `xml:"Owner"`
+}
+
+type enumerationPage struct {
+	Context  string      `xml:"EnumerationContext"`
+	End      *struct{}   `xml:"EndOfSequence"`
+	Shells   []shellItem `xml:"Items>Shell"`
+	Commands []struct {
+		ID string `xml:"CommandId"`
+	} `xml:"Items>Command"`
 }
 
 // Enumerate lists available shells on the server.
-// Returns a list of shells with their IDs, which can be used for reconnection.
 func (c *Client) Enumerate(ctx context.Context) ([]EnumerateShell, error) {
-	env := c.newRequest(ActionEnumerate).
-		WithResourceURI(NsShell). // Use shell namespace to enumerate shells
-		WithMaxEnvelopeSize(512000)
-
-	// Body with OptimizeEnumeration and MaxElements
-	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">
-  <wsman:OptimizeEnumeration/>
-  <wsman:MaxElements>32000</wsman:MaxElements>
-</wsen:Enumerate>`, NsEnumeration, NsWsman)
-	env.WithBody([]byte(body))
-
-	respBody, err := c.sendEnvelope(ctx, env)
+	page, err := c.enumerate(ctx, NsShell, "")
 	if err != nil {
 		return nil, fmt.Errorf("enumerate: %w", err)
 	}
-
-	// Parse response
-	var resp enumerateResponse
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		return nil, fmt.Errorf("decode shells enumeration: %w", err)
-	}
-	if resp.Body.EnumerateResponse == nil {
-		return nil, fmt.Errorf("missing shells enumeration response")
-	}
-	// Convert to EnumerateShell
 	var shells []EnumerateShell
-	for _, s := range resp.Body.EnumerateResponse.Items.Shells {
+	for _, s := range page.Shells {
 		if len(s.ShellID) != 1 || len(s.Owner) > 1 || len(s.State) > 1 ||
 			len(s.ResourceURI)+len(s.ResourceURIUpper) > 1 {
 			return nil, fmt.Errorf("ambiguous shell identity or state")
@@ -81,59 +58,50 @@ func (c *Client) Enumerate(ctx context.Context) ([]EnumerateShell, error) {
 			State:       strings.Join(s.State, ""), Owner: strings.Join(s.Owner, ""),
 		})
 	}
-
 	return shells, nil
 }
 
 // EnumerateCommands lists commands (pipelines) for a specific shell.
-// This is used to discover disconnected pipelines within a shell.
 func (c *Client) EnumerateCommands(ctx context.Context, shellID string) ([]string, error) {
-	env := c.newRequest(ActionEnumerate).
-		WithResourceURI(NsShell + "/Command"). // Command resource URI
-		WithMaxEnvelopeSize(512000)
-
-	// Body with filter by ShellId
-	body := fmt.Sprintf(`<wsen:Enumerate xmlns:wsen="%s" xmlns:wsman="%s">
-  <wsman:OptimizeEnumeration/>
-  <wsman:MaxElements>32000</wsman:MaxElements>
-  <wsman:Filter Dialect="http://schemas.dmtf.org/wbem/wsman/1/wsman/SelectorFilter">
-    <wsman:SelectorSet>
-      <wsman:Selector Name="ShellId">%s</wsman:Selector>
-    </wsman:SelectorSet>
-  </wsman:Filter>
-</wsen:Enumerate>`, NsEnumeration, NsWsman, xmlText(shellID))
-	env.WithBody([]byte(body))
-
-	respBody, err := c.sendEnvelope(ctx, env)
+	filter := `<wsman:Filter Dialect="http://schemas.dmtf.org/wbem/wsman/1/wsman/SelectorFilter">
+		<wsman:SelectorSet><wsman:Selector Name="ShellId">` + xmlText(shellID) + `</wsman:Selector></wsman:SelectorSet>
+	</wsman:Filter>`
+	page, err := c.enumerate(ctx, NsShell+"/Command", filter)
 	if err != nil {
 		return nil, fmt.Errorf("enumerate commands: %w", err)
 	}
+	var ids []string
+	for _, cmd := range page.Commands {
+		if !ValidCommandID(cmd.ID) {
+			return nil, fmt.Errorf("invalid command ID in enumeration")
+		}
+		ids = append(ids, cmd.ID)
+	}
+	return ids, nil
+}
 
-	// Parse response for CommandId elements
-	type commandEnumerateResp struct {
-		XMLName xml.Name `xml:"Envelope"`
-		Body    struct {
-			EnumerateResponse *struct {
-				Items struct {
-					Commands []struct {
-						CommandID string `xml:"CommandId"`
-					} `xml:"Command"`
-				} `xml:"Items"`
-			} `xml:"EnumerateResponse"`
-		} `xml:"Body"`
-	}
+func (c *Client) enumerate(ctx context.Context, uri, filter string) (*enumerationPage, error) {
+	req := c.newRequest(ActionEnumerate)
+	req.WithResourceURI(uri).WithBody([]byte(`<wsen:Enumerate xmlns:wsen="` + NsEnumeration + `" xmlns:wsman="` + NsWsman + `">
+		<wsman:OptimizeEnumeration/><wsman:MaxElements>32000</wsman:MaxElements>` + filter + `
+	</wsen:Enumerate>`))
 
-	var resp commandEnumerateResp
-	if err := xml.Unmarshal(respBody, &resp); err != nil {
-		return nil, fmt.Errorf("decode commands enumeration: %w", err)
-	}
-	if resp.Body.EnumerateResponse == nil {
-		return nil, fmt.Errorf("missing commands enumeration response")
-	}
-	var commandIDs []string
-	for _, cmd := range resp.Body.EnumerateResponse.Items.Commands {
-		commandIDs = append(commandIDs, cmd.CommandID)
+	var page enumerationPage
+	if err := c.receiveEnvelope(ctx, req, xml.Name{Local: "EnumerateResponse"}, &page); err != nil {
+		return nil, err
 	}
 
-	return commandIDs, nil
+	// OptimizeEnumeration can return all, some or none of the items. Decode
+	// each Pull into the same slices (encoding/xml appends), retaining the
+	// previous context when the server omits a replacement.
+	for page.End == nil && page.Context != "" {
+		before := len(page.Shells) + len(page.Commands)
+		if err := c.pull(ctx, uri, page.Context, PullOptions{}, &page); err != nil {
+			return nil, fmt.Errorf("pull: %w", err)
+		}
+		if page.End == nil && len(page.Shells)+len(page.Commands) == before {
+			return nil, fmt.Errorf("enumeration pull returned no items or end marker")
+		}
+	}
+	return &page, nil
 }

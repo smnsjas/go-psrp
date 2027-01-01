@@ -1,11 +1,9 @@
 package wsman
 
 import (
-	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 )
 
@@ -64,9 +62,13 @@ func (f *Fault) IsShellNotFound() bool {
 
 // IsTimeout returns true if the fault indicates a timeout.
 func (f *Fault) IsTimeout() bool {
-	const operationTimedOut = 0x80338029               // ERROR_WSMAN_OPERATION_TIMEDOUT
-	return uint32(f.WSManCode) == operationTimedOut || // #nosec G115 -- intentional HRESULT bit pattern
-		f.subcodeIs("TimedOut") || f.subcodeIs("OperationTimeout")
+	// MS-WSMV 3.1.4.14 specifies the numeric fault for an empty Receive.
+	// Never swallow another explicit error based on its subcode alone.
+	if f.WSManCode != 0 {
+		const operationTimedOut = 0x80338029
+		return int64(f.WSManCode) == operationTimedOut || int64(f.WSManCode) == operationTimedOut-1<<32
+	}
+	return f.subcodeIs("TimedOut") || f.subcodeIs("OperationTimeout")
 }
 
 // IsInvalidEnumerationContext reports whether the server rejected the enumeration context.
@@ -104,90 +106,6 @@ func CheckFault(data []byte) error {
 		return fault
 	}
 	return nil
-}
-
-func decodeSOAPResponse(data []byte, expected xml.Name, out any) (*Fault, error) {
-	if len(bytes.TrimSpace(data)) == 0 && out == nil {
-		return nil, nil
-	}
-	env := struct {
-		XMLName xml.Name      `xml:"http://www.w3.org/2003/05/soap-envelope Envelope"`
-		Body    *responseBody `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
-	}{Body: &responseBody{expected: expected, out: out}}
-	d := xml.NewDecoder(bytes.NewReader(data))
-	if err := d.Decode(&env); err != nil {
-		return nil, fmt.Errorf("decode SOAP response: %w", err)
-	}
-	for {
-		token, err := d.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("decode SOAP response: %w", err)
-		}
-		switch value := token.(type) {
-		case xml.Comment, xml.ProcInst:
-			continue
-		case xml.CharData:
-			if len(bytes.TrimSpace(value)) == 0 {
-				continue
-			}
-		}
-		return nil, errors.New("trailing data in SOAP response")
-	}
-	if !env.Body.decoded {
-		return nil, errors.New("missing SOAP response body")
-	}
-	if out != nil && !env.Body.matched && env.Body.fault == nil {
-		return nil, fmt.Errorf("missing SOAP %s response", expected.Local)
-	}
-	return env.Body.fault, nil
-}
-
-type responseBody struct {
-	expected xml.Name
-	out      any
-	fault    *Fault
-	decoded  bool
-	matched  bool
-}
-
-func (b *responseBody) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
-	if b.decoded {
-		return errors.New("duplicate SOAP response body")
-	}
-	b.decoded = true
-	for {
-		token, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch elem := token.(type) {
-		case xml.StartElement:
-			switch {
-			case elem.Name == (xml.Name{Space: NsSoap, Local: "Fault"}):
-				if b.fault != nil {
-					return errors.New("duplicate SOAP fault")
-				}
-				b.fault, err = decodeFault(d, &elem)
-			case b.out != nil && elem.Name.Local == b.expected.Local &&
-				(b.expected.Space == "" || elem.Name.Space == b.expected.Space):
-				if b.matched {
-					return fmt.Errorf("duplicate SOAP %s response", elem.Name.Local)
-				}
-				b.matched = true
-				err = d.DecodeElement(b.out, &elem)
-			default:
-				err = d.Skip()
-			}
-			if err != nil {
-				return err
-			}
-		case xml.EndElement:
-			return nil
-		}
-	}
 }
 
 func decodeFault(d *xml.Decoder, start *xml.StartElement) (*Fault, error) {

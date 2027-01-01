@@ -312,13 +312,15 @@ func TestSubscribeBlockResumesAndStopsOnClose(t *testing.T) {
 }
 
 func TestSubscribePullTimeout(t *testing.T) {
+	longPoll := wsman.PullOptions{OperationTimeout: time.Minute}
 	for _, tt := range []struct {
 		name string
 		opts SubscribeOptions
 		want time.Duration
 	}{
-		{"default", SubscribeOptions{}, 45 * time.Second},
-		{"configured", SubscribeOptions{PullTimeout: 51 * time.Second}, 51 * time.Second},
+		{"default operation plus network delay", SubscribeOptions{}, 25 * time.Second},
+		{"default client cap", SubscribeOptions{PullOptions: longPoll}, 45 * time.Second},
+		{"configured client cap", SubscribeOptions{PullTimeout: 51 * time.Second, PullOptions: longPoll}, 51 * time.Second},
 		{"earlier expiry", SubscribeOptions{Expires: 9 * time.Second}, 7 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

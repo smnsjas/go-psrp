@@ -64,7 +64,7 @@ func wireConnectReply(t *testing.T, poolID uuid.UUID) string {
 }
 
 func wireReceiveReply(data []byte) string {
-	return fmt.Sprintf(`<ReceiveResponse><Stream Name="stdout">%s</Stream></ReceiveResponse>`, base64.StdEncoding.EncodeToString(data))
+	return fmt.Sprintf(`<ReceiveResponse xmlns="%s"><Stream Name="stdout">%s</Stream></ReceiveResponse>`, wsman.NsShell, base64.StdEncoding.EncodeToString(data))
 }
 
 func wirePoolReceiveReply(t *testing.T, poolID uuid.UUID) string {
