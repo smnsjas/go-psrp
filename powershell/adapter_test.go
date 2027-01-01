@@ -3,6 +3,7 @@ package powershell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -119,16 +120,15 @@ func TestAdapter_Read_BufferedData(t *testing.T) {
 	}
 
 	// Update mock for second read
-	mock.receiveData = []byte("second")
+	copy(mock.receiveData, "overwritten")
 
-	// Second read should get remaining buffered data + poll for more
+	// The unread bytes come from the first response.
 	n, err = adapter.Read(buf)
 	if err != nil {
 		t.Fatalf("Second Read failed: %v", err)
 	}
-	// Should get remaining "-dat" from first read's buffer
-	if n == 0 {
-		t.Error("Second Read returned 0 bytes")
+	if string(buf[:n]) != "data" {
+		t.Errorf("second read = %q", buf[:n])
 	}
 }
 
@@ -137,20 +137,111 @@ func TestAdapter_Context(t *testing.T) {
 	mock := &mockWSManClient{}
 	adapter := NewAdapter(mock, dummyEPR(), "command-id")
 
-	// Cancel the context
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
 	adapter.SetContext(ctx)
-
-	time.Sleep(10 * time.Millisecond)
-
-	_, err := adapter.Read(make([]byte, 1024))
-	if err == nil {
-		t.Error("expected context deadline exceeded error")
+	cancel()
+	if _, err := adapter.Read(make([]byte, 1)); !errors.Is(err, context.Canceled) {
+		t.Errorf("read returned %v, want cancellation", err)
 	}
 }
 
-// TestAdapter_ImplementsReadWriter verifies interface compliance.
-func TestAdapter_ImplementsReadWriter(_ *testing.T) {
-	var _ io.ReadWriter = (*Adapter)(nil)
+var _ io.ReadWriter = (*Adapter)(nil)
+
+func TestCommandReader(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport bool
+	}{{"adapter", false}, {"transport", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			client := &mockTransportClient{receiveFunc: func(context.Context, *wsman.EndpointReference, string) (*wsman.ReceiveResult, error) {
+				calls++
+				switch calls {
+				case 1:
+					return &wsman.ReceiveResult{}, nil
+				case 2:
+					return &wsman.ReceiveResult{Stdout: []byte("final"), CommandState: wsman.NsShell + "/CommandState/Done"}, nil
+				default:
+					return nil, io.ErrUnexpectedEOF
+				}
+			}}
+			var r io.Reader = NewAdapter(client, dummyEPR(), mockCommandID)
+			if tc.transport {
+				r = NewWSManTransport(client, dummyEPR(), mockCommandID)
+			}
+			if n, err := r.Read(nil); n != 0 || err != nil || calls != 0 {
+				t.Errorf("empty read = (%d, %v), polls=%d", n, err, calls)
+			}
+			buf := make([]byte, 2)
+			if n, err := r.Read(buf); n != 2 || err != nil || string(buf) != "fi" {
+				t.Fatalf("first read = (%q, %v)", buf[:n], err)
+			}
+			rest, err := io.ReadAll(r)
+			if err != nil || string(rest) != "nal" || calls != 2 {
+				t.Fatalf("remaining data = (%q, %v), polls=%d", rest, err, calls)
+			}
+		})
+	}
+}
+
+func TestAdapterWriteDuringReceive(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	input := make(chan struct{})
+	client := &mockTransportClient{
+		receiveFunc: func(ctx context.Context, _ *wsman.EndpointReference, _ string) (*wsman.ReceiveResult, error) {
+			close(started)
+			select {
+			case <-input:
+				return &wsman.ReceiveResult{Done: true}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+		sendFunc: func(context.Context, *wsman.EndpointReference, string, string, []byte) error {
+			close(input)
+			return nil
+		},
+	}
+	a := NewAdapter(client, dummyEPR(), mockCommandID)
+	a.SetContext(ctx)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := a.Read(make([]byte, 1))
+		readDone <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("receive did not start")
+	}
+	if _, err := a.Write([]byte("input")); err != nil {
+		t.Error(err)
+	}
+	if err := <-readDone; err != io.EOF {
+		t.Fatalf("read returned %v", err)
+	}
+}
+
+func TestCommandReaderRejectsBadResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result *wsman.ReceiveResult
+		err    error
+	}{
+		{"partial", &wsman.ReceiveResult{Stdout: []byte("gap")}, io.ErrUnexpectedEOF},
+		{"nil response", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockTransportClient{receiveFunc: func(context.Context, *wsman.EndpointReference, string) (*wsman.ReceiveResult, error) {
+				return tc.result, tc.err
+			}}
+			a := NewWSManTransport(client, dummyEPR(), mockCommandID)
+			n, err := a.Read(make([]byte, 4))
+			if n != 0 || err == nil || tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("bad response read = %d, %v", n, err)
+			}
+		})
+	}
 }

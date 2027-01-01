@@ -4,6 +4,8 @@ package powershell
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"sync"
 
@@ -19,17 +21,14 @@ type WSManClient interface {
 // Adapter bridges WSMan's request/response model to go-psrpcore's io.ReadWriter interface.
 // It handles the conversion between WSMan Send/Receive and streaming I/O.
 type Adapter struct {
-	mu sync.Mutex
+	mu      sync.Mutex // protects ctx
+	writeMu sync.Mutex
+	reader  commandReader
 
 	client    WSManClient
 	epr       *wsman.EndpointReference
 	commandID string
 
-	// Read buffering
-	readBuf bytes.Buffer
-	done    bool
-
-	// Context for cancellation
 	ctx context.Context
 }
 
@@ -43,78 +42,88 @@ func NewAdapter(client WSManClient, epr *wsman.EndpointReference, commandID stri
 	}
 }
 
-// SetContext sets the context for cancellation of operations.
+// SetContext sets the context for subsequent operations.
 func (a *Adapter) SetContext(ctx context.Context) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.ctx = ctx
 }
 
+func (a *Adapter) context() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ctx
+}
+
 // Write sends data to the command's stdin stream via WSMan Send.
 // Implements io.Writer.
 func (a *Adapter) Write(p []byte) (int, error) {
-	a.mu.Lock()
-	ctx := a.ctx
-	a.mu.Unlock()
-
-	err := a.client.Send(ctx, a.epr, a.commandID, "stdin", p)
-	if err != nil {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	if a.client == nil {
+		return 0, errors.New("transport not configured")
+	}
+	ctx := a.context()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := a.client.Send(ctx, a.epr, a.commandID, inputStream, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-// Read receives data from the command's stdout stream via WSMan Receive.
-// Implements io.Reader.
-//
-// The adapter buffers received data and returns it in chunks as requested.
-// If no data is immediately available, it polls the WSMan Receive operation.
-// Returns io.EOF when the command has completed and all data has been read.
+// Read polls for stdout until data arrives, the command ends or the context
+// is canceled. A pending read does not prevent writing input to the command.
 func (a *Adapter) Read(p []byte) (int, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	return a.reader.read(a.context(), p, a.client, a.epr, a.commandID)
+}
 
-	// Check context first
-	if err := a.ctx.Err(); err != nil {
-		return 0, err
+// commandReader owns the unread output and end-of-stream state of one WSMan command.
+type commandReader struct {
+	mu      sync.Mutex
+	pending bytes.Buffer
+	done    bool
+}
+
+func (r *commandReader) read(ctx context.Context, p []byte, client WSManClient, epr *wsman.EndpointReference, id string) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if client == nil {
+		return 0, errors.New("transport not configured")
 	}
 
-	// Return buffered data if available
-	if a.readBuf.Len() > 0 {
-		return a.readBuf.Read(p)
-	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if r.pending.Len() > 0 {
+			return r.pending.Read(p)
+		}
+		if r.done {
+			return 0, io.EOF
+		}
 
-	// Check if already done
-	if a.done {
-		return 0, io.EOF
+		result, err := client.Receive(ctx, epr, id)
+		if err != nil {
+			// A gap in a PSRP fragment invalidates the entire response.
+			return 0, fmt.Errorf("wsman receive: %w", err)
+		}
+		if result == nil {
+			return 0, errors.New("wsman receive: missing response")
+		}
+		r.done = result.Done || result.CommandState == wsman.NsShell+"/CommandState/Done" || result.CommandState == "Done"
+		if len(result.Stdout) == 0 {
+			// An operation timeout is an empty poll (MS-WSMV 3.1.4.14).
+			continue
+		}
+		n := copy(p, result.Stdout)
+		if n < len(result.Stdout) {
+			r.pending.Write(result.Stdout[n:])
+		}
+		return n, nil
 	}
-
-	// Poll for more data
-	result, err := a.client.Receive(a.ctx, a.epr, a.commandID)
-	if err != nil {
-		return 0, err
-	}
-
-	// Buffer the received data
-	if len(result.Stdout) > 0 {
-		a.readBuf.Write(result.Stdout)
-	}
-
-	// Mark done if command completed
-	if result.Done {
-		a.done = true
-	}
-
-	// Return buffered data or EOF
-	if a.readBuf.Len() > 0 {
-		return a.readBuf.Read(p)
-	}
-
-	if a.done {
-		return 0, io.EOF
-	}
-
-	// No data available yet but not done - return 0 bytes
-	// The caller should retry
-	return 0, nil
 }

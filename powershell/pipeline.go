@@ -21,12 +21,7 @@ func (p *Pipeline) CommandID() string {
 // GetAdapter returns an io.ReadWriter adapter for this pipeline.
 // This can be passed to go-psrpcore's runspace.New() as the transport.
 func (p *Pipeline) GetAdapter() *Adapter {
-	return &Adapter{
-		client:    p.client,
-		epr:       p.epr,
-		commandID: p.commandID,
-		ctx:       context.Background(),
-	}
+	return NewAdapter(p.client, p.epr, p.commandID)
 }
 
 // Close terminates this pipeline.
@@ -35,4 +30,4 @@ func (p *Pipeline) Close(ctx context.Context) error {
 }
 
 // SignalTerminate is the signal code to terminate a command.
-const SignalTerminate = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/terminate"
+const SignalTerminate = wsman.SignalTerminate
