@@ -46,6 +46,7 @@ const (
 	wsmanSendReply          = "<SendResponse/>"
 	wsmanSignalReply        = "<SignalResponse/>"
 	wsmanDeleteReply        = "<DeleteResponse/>"
+	wsmanDisconnectReply    = "<DisconnectResponse/>"
 	asyncResourceURI        = "http://schemas.microsoft.com/powershell/CustomEndpoint"
 	asyncServerCommand      = "urn:winrm:server-command"
 	asyncRecoveredOutput    = "recovered"
@@ -112,7 +113,7 @@ func (f *asyncWSManFixture) handle(ctx context.Context, body string) (string, er
 		}
 		return wsmanSignalReply, nil
 	case strings.Contains(body, wsman.ActionDisconnect):
-		return "<DisconnectResponse/>", nil
+		return wsmanDisconnectReply, nil
 	default:
 		return "", errors.New("unexpected WSMan action")
 	}
@@ -330,6 +331,63 @@ func reconnectWithSetupContext(t *testing.T, c *Client, state *SessionState) {
 	}
 }
 
+func TestFailedRestorePreservesShell(t *testing.T) {
+	const (
+		failedRead = "failed receive"
+		canceled   = "canceled during receive"
+		closed     = "closed before publish"
+	)
+	for _, stage := range []string{failedRead, canceled, closed} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			shell, id := uuid.NewString(), uuid.New()
+			disconnects := 0
+			var c *Client
+			c = fixtureWSMan(t, func(op context.Context, body string) (string, error) {
+				switch {
+				case strings.Contains(body, wsman.ActionConnect):
+					return wireConnectReply(t, id), nil
+				case strings.Contains(body, wsman.ActionReceive):
+					switch stage {
+					case failedRead:
+						return "", io.ErrUnexpectedEOF
+					case canceled:
+						cancel()
+					case closed:
+						// Model Close marking the client closed before publishSession.
+						c.mu.Lock()
+						c.closed = true
+						c.mu.Unlock()
+					}
+					return wirePoolReceiveReply(t, id), nil
+				case strings.Contains(body, wsman.ActionDisconnect):
+					disconnects++
+					if !strings.Contains(body, shell) || op.Err() != nil {
+						t.Error("invalid rollback request")
+					}
+					return wsmanDisconnectReply, nil
+				default:
+					t.Error("unexpected action during reattach")
+					return "", errors.New("unexpected WSMan action")
+				}
+			})
+			if err := c.SetPoolID(id.String()); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Reconnect(ctx, shell); err == nil || c.IsConnected() {
+				t.Fatal("failed reattach published a session")
+			}
+			if err := c.Close(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if disconnects != 1 {
+				t.Fatalf("got %d disconnects, want one", disconnects)
+			}
+		})
+	}
+}
+
 func TestHandshakeRollbackAndLogPrivacy(t *testing.T) {
 	const marker = "SYNTHETIC_PRIVATE_CONTENT"
 	for _, tc := range []struct {
@@ -395,7 +453,11 @@ func TestCloseCancelsUnpublishedSetup(t *testing.T) {
 }
 
 func TestFailedReceiveDoesNotReplayWithoutOptIn(t *testing.T) {
-	for _, attempts := range []int{0, 1, 3} {
+	for _, tc := range []struct {
+		attempts   int
+		breaker    bool
+		wantStarts int
+	}{{0, false, 1}, {1, false, 1}, {3, false, 3}, {2, true, 1}} {
 		var starts, cleanups atomic.Int32
 		b := &MockBackend{PrepareFunc: func(context.Context, *pipeline.Pipeline, string) (io.Reader, func(), error) {
 			starts.Add(1)
@@ -404,14 +466,20 @@ func TestFailedReceiveDoesNotReplayWithoutOptIn(t *testing.T) {
 		c := &Client{connected: true, config: DefaultConfig(), backend: b, semaphore: newPoolSemaphore(1, 0, 0), psrpPool: runspace.New(&DummyReadWriter{}, uuid.New())}
 		c.psrpPool.ResumeOpened()
 		c.config.Reconnect.Enabled = true
-		if attempts != 0 {
-			c.config.Retry = &RetryPolicy{Enabled: attempts > 1, MaxAttempts: attempts, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
+		if tc.attempts != 0 {
+			c.config.Retry = &RetryPolicy{Enabled: tc.attempts > 1, MaxAttempts: tc.attempts, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond}
 		}
-		_, err := c.Execute(t.Context(), "example")
+		if tc.breaker {
+			c.circuitBreaker = NewCircuitBreaker(&CircuitBreakerPolicy{Enabled: true, FailureThreshold: 1})
+		}
+		result, err := c.Execute(t.Context(), "example")
+		if tc.breaker && (!errors.Is(err, ErrCircuitOpen) || result == nil) {
+			t.Fatalf("blocked retry lost its error or partial result: %v, %v", result, err)
+		}
 		if !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("lost indeterminate status: %v", err)
 		}
-		if int(starts.Load()) != max(1, attempts) || cleanups.Load() != starts.Load() {
+		if int(starts.Load()) != tc.wantStarts || cleanups.Load() != starts.Load() {
 			t.Fatalf("starts=%d cleanups=%d", starts.Load(), cleanups.Load())
 		}
 	}

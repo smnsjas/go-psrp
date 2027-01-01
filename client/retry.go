@@ -69,36 +69,33 @@ func calculateRetryBackoff(attempt int, policy *RetryPolicy) time.Duration {
 		delay = 100 * time.Millisecond
 	}
 
-	if attempt <= 1 {
-		return applyJitter(delay, policy.Jitter)
+	limit := policy.MaxDelay
+	if limit <= 0 {
+		limit = 5 * time.Second
 	}
-
-	// Calculate exponential backoff: delay * (multiplier ^ (attempt - 1))
 	multiplier := policy.Multiplier
-	if multiplier < 1.0 {
-		multiplier = 2.0
+	if multiplier < 1 || math.IsNaN(multiplier) {
+		multiplier = 2
 	}
-
-	// Use float64 for calculation to avoid overflow before capping
-	backoffFloat := float64(delay) * math.Pow(multiplier, float64(attempt-1))
-
-	// Check for overflow or exceeding max duration
-	if backoffFloat > float64(policy.MaxDelay) || backoffFloat > float64(math.MaxInt64) {
-		backoff := policy.MaxDelay
-		if backoff <= 0 {
-			backoff = 5 * time.Second
-		}
-		return applyJitter(backoff, policy.Jitter)
+	if attempt > 1 {
+		delay = cappedDelay(float64(delay)*math.Pow(multiplier, float64(attempt-1)), limit)
 	}
+	return min(limit, applyJitter(min(delay, limit), policy.Jitter))
+}
 
-	return applyJitter(time.Duration(backoffFloat), policy.Jitter)
+// Compare before converting to a duration. MaxInt64 rounds up in float64.
+func cappedDelay(delay float64, limit time.Duration) time.Duration {
+	if delay >= float64(limit) {
+		return limit
+	}
+	return time.Duration(delay)
 }
 
 // applyJitter adds random variation to a duration to prevent thundering herd.
 // jitterFactor is a value between 0.0 and 1.0 representing the ± variation.
 // Example: jitterFactor=0.1 means ±10% variation.
 func applyJitter(d time.Duration, jitterFactor float64) time.Duration {
-	if jitterFactor <= 0 || jitterFactor > 1.0 {
+	if jitterFactor <= 0 || jitterFactor > 1.0 || math.IsNaN(jitterFactor) {
 		return d
 	}
 
@@ -109,21 +106,12 @@ func applyJitter(d time.Duration, jitterFactor float64) time.Duration {
 	jitterRange := float64(d) * jitterFactor
 	jitter := (randFloat*2 - 1) * jitterRange
 
-	result := time.Duration(float64(d) + jitter)
-	if result < 0 {
-		return 0
-	}
-	return result
+	return cappedDelay(float64(d)+jitter, math.MaxInt64)
 }
 
 // cryptoRandFloat64 returns a cryptographically secure random float64 in [0, 1).
-// Uses crypto/rand per golang-expert security guidelines.
 func cryptoRandFloat64() float64 {
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// Fallback to neutral (no jitter) on error - should never happen
-		return 0.5
-	}
-	// Convert to uint64 and normalize to [0, 1)
-	return float64(binary.LittleEndian.Uint64(b[:])) / float64(math.MaxUint64)
+	rand.Read(b[:])
+	return float64(binary.LittleEndian.Uint64(b[:])>>11) / (1 << 53)
 }

@@ -93,15 +93,16 @@ type ReconnectPolicy struct {
 	// Enabled activates automatic reconnection on transient failures.
 	Enabled bool
 
-	// MaxAttempts is the maximum number of reconnection attempts.
-	// 0 means infinite retries.
+	// MaxAttempts is the maximum number of automatic attempts per failed session.
+	// Set to zero to keep trying until Close or a successful connection.
 	MaxAttempts int
 
-	// InitialDelay is the delay before the first reconnection attempt.
+	// InitialDelay is the delay after the first failed attempt. The first
+	// attempt starts as soon as the monitor detects an unhealthy session.
 	InitialDelay time.Duration
 
 	// MaxDelay is the maximum delay between reconnection attempts.
-	// Delays grow exponentially up to this cap.
+	// The cap includes jitter.
 	MaxDelay time.Duration
 
 	// Jitter adds randomness to delays to prevent thundering herd.
@@ -134,7 +135,7 @@ type RetryPolicy struct {
 	// Default: 100ms.
 	InitialDelay time.Duration
 
-	// MaxDelay is the maximum delay between retries (exponential cap).
+	// MaxDelay is the maximum delay between retries, including jitter.
 	// Default: 5s.
 	MaxDelay time.Duration
 
@@ -184,8 +185,8 @@ type Config struct {
 	// WARNING: Only use for testing.
 	InsecureSkipVerify bool
 
-	// Timeout bounds individual HTTP requests and waits for an available
-	// runspace. Use a context deadline to bound an entire command.
+	// Timeout bounds individual HTTP requests, reconnect attempts and waits
+	// for an available runspace. Use a context deadline to bound an entire command.
 	Timeout time.Duration
 
 	// PipelineChannelTimeout bounds delivery to a full output stream.

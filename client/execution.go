@@ -1,6 +1,7 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -53,15 +54,15 @@ func (c *Client) Execute(ctx context.Context, script string) (result *Result, er
 		logger.LogCommand(SubtypeCommandExecute, OutcomeAttempt, SeverityInfo, nil)
 		defer func() { logger.logCommandResult(result, err) }()
 	}
-	run := func() error { result, err = c.executeOnce(ctx, script); return err }
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if ctx.Err() != nil {
 			return result, errors.Join(err, ctx.Err())
 		}
-		if c.circuitBreaker != nil {
-			err = c.circuitBreaker.Execute(run)
-		} else {
-			err = run()
+		previous, previousErr := result, err
+		result, err = c.executeOnce(ctx, script)
+		// Refusing a retry cannot resolve whether the previous command ran.
+		if previousErr != nil && err != nil && !errors.Is(err, ErrOutcomeUnknown) {
+			return cmp.Or(result, previous), errors.Join(previousErr, err)
 		}
 		if attempt == attempts || !isRetryableCommandFailure(err) {
 			break
@@ -80,12 +81,21 @@ func isRetryableCommandFailure(err error) bool {
 		!errors.Is(err, ErrMalformedOutput) && !errors.Is(err, ErrOutputLimit)
 }
 
-func (c *Client) executeOnce(ctx context.Context, script string) (*Result, error) {
-	sr, err := c.ExecuteStream(ctx, script)
-	if err != nil {
-		return nil, err
+func (c *Client) executeOnce(ctx context.Context, script string) (result *Result, err error) {
+	run := func() error {
+		sr, err := c.ExecuteStream(ctx, script)
+		if err != nil {
+			return err
+		}
+		result, err = c.collect(sr)
+		return err
 	}
-	return c.collect(sr)
+	if c.circuitBreaker != nil {
+		err = c.circuitBreaker.Execute(run)
+	} else {
+		err = run()
+	}
+	return result, err
 }
 
 // collect drains every channel, even after a bad record, so backpressure on a
