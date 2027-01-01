@@ -22,7 +22,8 @@ func ExampleNew() {
 	// 2. Create the client
 	c, err := client.New("server.example.com", cfg)
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 
 	// 3. Cleanup on exit
@@ -36,13 +37,15 @@ func ExampleNew() {
 	// 4. Connect explicitly
 	ctx := context.Background()
 	if err := c.Connect(ctx); err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 
 	// 5. Execute commands
 	result, err := c.Execute(ctx, "Get-Process | Select-Object -First 1")
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 
 	// 6. Process output
@@ -63,7 +66,8 @@ func ExampleClient_Execute_errorHandling() {
 	cfg.Password = "synthetic-fixture"
 	c, err := client.New("server.local", cfg)
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 	ctx := context.Background()
 
