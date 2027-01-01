@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -190,6 +191,49 @@ func TestHvAdapterWriteDeadlines(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestHvPacketFramingAtEverySplit(t *testing.T) {
+	const guid = "00000000-0000-0000-0000-000000000000"
+	const data = "<Data Stream='Default' PSGuid='" + guid + "'>YWJj</Data>"
+	const ack = "<DataAck PSGuid='" + guid + "' />"
+	const input = data + ack + "\r\n" + data
+	const want = data + "\n" + ack + "\n" + data + "\n"
+	for i := 1; i < len(input); i++ {
+		frame := &hvPacketReadWriter{r: io.MultiReader(strings.NewReader(input[:i]), strings.NewReader(input[i:]))}
+		got, err := io.ReadAll(frame)
+		if err != nil || string(got) != want {
+			t.Errorf("split at byte %d after %q: got %q, %v", i, input[i-1], got, err)
+		}
+	}
+}
+
+func TestHvFramingByteAtATime(t *testing.T) {
+	var wire bytes.Buffer
+	peer := outofproc.NewTransportFromReadWriter(&wire)
+	payload := bytes.Repeat([]byte("abcd"), 128)
+	if err := peer.SendData(outofproc.NullGUID, payload); err != nil {
+		t.Fatal(err)
+	}
+	frame := &hvPacketReadWriter{r: iotest.OneByteReader(&wire)}
+	got, err := outofproc.NewTransportFromReadWriter(frame).ReceivePacket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != outofproc.PacketTypeData || !bytes.Equal(got.Data, payload) {
+		t.Error("fragmented packet changed during reassembly")
+	}
+}
+
+func TestHvFramingRemoteErrorAcrossReads(t *testing.T) {
+	const marker = "__HyperVSocketError__"
+	for i := 1; i < len(marker); i++ {
+		frame := &hvPacketReadWriter{r: io.MultiReader(strings.NewReader("<Data>"+strings.Repeat("A", 64)+marker[:i]), strings.NewReader(marker[i:]+"private diagnostic"))}
+		got, err := io.ReadAll(frame)
+		if err == nil || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private diagnostic") || len(got) != 0 {
+			t.Fatalf("remote error split at %d was missed or exposed", i)
+		}
 	}
 }
 

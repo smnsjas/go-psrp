@@ -14,7 +14,7 @@ import (
 type hvPacketReadWriter struct {
 	r          io.Reader
 	w          io.Writer
-	buf        []byte
+	buf        bytes.Buffer
 	carry      []byte
 	pendingErr error
 	scratch    [32 << 10]byte
@@ -28,7 +28,7 @@ func (n *hvPacketReadWriter) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	for len(n.buf) == 0 {
+	for n.buf.Len() == 0 {
 		if n.pendingErr != nil {
 			return 0, n.pendingErr
 		}
@@ -39,22 +39,16 @@ func (n *hvPacketReadWriter) Read(p []byte) (int, error) {
 		if readN == 0 && err == nil {
 			n.pendingErr = io.ErrNoProgress
 		}
-		n.carry = append(n.carry, n.scratch[:readN]...)
-		if bytes.Contains(n.carry, []byte("__HyperVSocketError__")) {
-			n.carry = nil
-			return 0, errors.New("HvSocket remote transport error")
-		}
-		n.buf, n.carry, err = splitHvPackets(n.carry)
-		if err != nil {
+		if err := n.frame(n.scratch[:readN]); err != nil {
+			n.buf.Reset()
+			n.pendingErr = err
 			return 0, err
 		}
-		if n.pendingErr != nil && len(bytes.TrimSpace(n.carry)) > 0 {
+		if n.pendingErr != nil && len(n.carry) > 0 {
 			n.pendingErr = fmt.Errorf("incomplete HvSocket packet: %w", errors.Join(io.ErrUnexpectedEOF, n.pendingErr))
 		}
 	}
-	nn := copy(p, n.buf)
-	n.buf = n.buf[nn:]
-	return nn, nil
+	return n.buf.Read(p)
 }
 
 func (n *hvPacketReadWriter) Write(p []byte) (int, error) {
@@ -71,13 +65,28 @@ func (n *hvPacketReadWriter) Write(p []byte) (int, error) {
 	return nn, err
 }
 
-func splitHvPackets(data []byte) (out, remaining []byte, err error) {
+// frame preserves incomplete XML verbatim across socket reads. Only whitespace
+// between packets may be discarded, never a space between attributes.
+func (n *hvPacketReadWriter) frame(chunk []byte) error {
+	const remoteError = "__HyperVSocketError__"
+	// A marker can straddle two reads. Retain enough overlap for the longest
+	// marker so a fragmented packet doesn't require rescanning its entire body.
+	scan := max(0, len(n.carry)-len(remoteError)+1)
+	data := chunk
+	if len(n.carry) > 0 {
+		data = append(n.carry, chunk...)
+		n.carry = data
+	}
+	if bytes.Contains(data[scan:], []byte(remoteError)) {
+		return errors.New("HvSocket remote transport error")
+	}
 	for len(data) != 0 {
 		start := bytes.IndexByte(data, '<')
 		if start < 0 {
 			break
 		}
 		data = data[start:]
+		scan = max(0, scan-start)
 		isData := bytes.HasPrefix(data, []byte("<Data ")) || bytes.HasPrefix(data, []byte("<Data>"))
 		endMarker := []byte("/>")
 		limit := 256
@@ -85,28 +94,31 @@ func splitHvPackets(data []byte) (out, remaining []byte, err error) {
 			endMarker = []byte("</Data>")
 			limit = maxHvPacketBytes
 		}
-		end := bytes.Index(data[:min(len(data), limit)], endMarker)
+		end := bytes.Index(data[scan:min(len(data), limit)], endMarker)
 		if end < 0 {
 			if len(data) >= limit {
-				return nil, nil, fmt.Errorf("HvSocket packet exceeds %d bytes or has no closing element", limit)
+				return fmt.Errorf("HvSocket packet exceeds %d bytes or has no closing element", limit)
 			}
 			break
 		}
-		end += len(endMarker)
+		end += scan + len(endMarker)
 		if !isData && bytes.IndexByte(data[1:end], '<') >= 0 {
-			return nil, nil, errors.New("malformed HvSocket control packet")
+			return errors.New("malformed HvSocket control packet")
 		}
 		if hvTrace {
 			// The packet may contain arbitrary remote script or object data.
 			log.Printf("[hvsock-backend] packet data=%t bytes=%d", isData, end)
 		}
-		out = append(out, data[:end]...)
-		out = append(out, '\n')
+		n.buf.Grow(end + 1)
+		n.buf.Write(data[:end])
+		n.buf.WriteByte('\n')
 		data = data[end:]
+		scan = 0
 	}
-	data = bytes.TrimSpace(data)
+	data = bytes.TrimLeft(data, " \t\r\n")
 	if len(data) >= maxHvPacketBytes {
-		return nil, nil, fmt.Errorf("partial HvSocket packet exceeds %d bytes", maxHvPacketBytes)
+		return fmt.Errorf("partial HvSocket packet exceeds %d bytes", maxHvPacketBytes)
 	}
-	return out, data, nil
+	n.carry = append(n.carry[:0], data...)
+	return nil
 }
