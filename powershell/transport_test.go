@@ -3,6 +3,7 @@ package powershell
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/google/uuid"
@@ -287,5 +288,22 @@ func TestWSManTransport_SendCommand_NoOp(t *testing.T) {
 	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyEPR(), "")
 	if err := transport.SendCommand(uuid.New()); err != nil {
 		t.Errorf("SendCommand returned error: %v", err)
+	}
+}
+
+func TestConfigureStartsFreshReader(t *testing.T) {
+	client := &mockTransportClient{receiveFunc: func(_ context.Context, _ *wsman.EndpointReference, id string) (*wsman.ReceiveResult, error) {
+		return &wsman.ReceiveResult{Stdout: []byte(id), Done: true}, nil
+	}}
+	tr := NewWSManTransport(client, dummyEPR(), "old")
+	if _, err := io.ReadFull(tr, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"next-command", "last-command"} {
+		tr.Configure(client, dummyEPR(), id)
+		got, err := io.ReadAll(tr)
+		if err != nil || string(got) != id {
+			t.Errorf("command %q returned %q, %v", id, got, err)
+		}
 	}
 }

@@ -1,10 +1,8 @@
 package powershell
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"sync"
 
 	"github.com/google/uuid"
@@ -19,7 +17,6 @@ const (
 // WSManTransport bridges a WSMan command to go-psrpcore's io.ReadWriter.
 type WSManTransport struct {
 	mu      sync.Mutex
-	readMu  sync.Mutex
 	writeMu sync.Mutex // Serializes writes to ensure fragment order
 
 	client    PoolClient
@@ -27,9 +24,7 @@ type WSManTransport struct {
 	commandID string
 	ctx       context.Context
 
-	// Buffered data from Receive
-	readBuf bytes.Buffer
-	done    bool
+	reader *commandReader
 
 	// pipelineIDs maps PSRP pipeline UUIDs to WSMan command IDs.
 	// This enables MultiplexedTransport: SendPipelineData looks up
@@ -46,6 +41,7 @@ func NewWSManTransport(client PoolClient, epr *wsman.EndpointReference, commandI
 		epr:       epr,
 		commandID: commandID,
 		ctx:       context.Background(),
+		reader:    new(commandReader),
 	}
 }
 
@@ -100,68 +96,10 @@ func (t *WSManTransport) Read(p []byte) (int, error) {
 
 // ReadContext serializes the read buffer independently of writes and setup.
 func (t *WSManTransport) ReadContext(ctx context.Context, p []byte) (int, error) {
-	t.readMu.Lock()
-	defer t.readMu.Unlock()
-	client, epr, id, _ := t.snapshot()
-	if client == nil {
-		return 0, fmt.Errorf("transport not configured")
-	}
-	// Check context first
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-
-	// Return buffered data if available
-	if t.readBuf.Len() > 0 {
-		return t.readBuf.Read(p)
-	}
-
-	// Already done
-	if t.done {
-		return 0, io.EOF
-	}
-
-	// Poll for more data with retry loop
-	// WSMan Receive is a long-poll but may return empty on timeout
-	for {
-		// Check context before each poll
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-
-		// Receive output for this command.
-		// Note: For concurrent pipelines, the transport must be configured per-pipeline.
-		result, err := client.Receive(ctx, epr, id)
-		if err != nil {
-			// A corrupt stream can leave a gap anywhere in the byte sequence.
-			// Discard the response as a unit instead of splicing fragments.
-			return 0, fmt.Errorf("wsman receive: %w", err)
-		}
-
-		// Buffer the stdout (already decoded from base64 by wsman.Client)
-		if len(result.Stdout) > 0 {
-			t.readBuf.Write(result.Stdout)
-		}
-
-		// Mark done if command completed
-		if result.Done || result.CommandState == wsman.NsShell+"/CommandState/Done" {
-			t.done = true
-		}
-
-		// Return buffered data if we got any
-		if t.readBuf.Len() > 0 {
-			return t.readBuf.Read(p)
-		}
-
-		// If done with no more data, return EOF
-		if t.done {
-			return 0, io.EOF
-		}
-
-		// No data yet, WSMan timed out - poll again
-		// The WSMan Receive timeout is handled by the server (~60s)
-		// so this loop won't spin, it just re-polls after timeout
-	}
+	t.mu.Lock()
+	reader, client, epr, id := t.reader, t.client, t.epr, t.commandID
+	t.mu.Unlock()
+	return reader.read(ctx, p, client, epr, id)
 }
 
 // Close signals the command to terminate.
@@ -174,13 +112,15 @@ func (t *WSManTransport) Close() error {
 }
 
 // Configure sets the WSMan client and IDs for the transport.
-// This allows the transport to be created before the shell/command are established.
+// In-flight reads finish on the previous command. Subsequent reads start
+// with an empty buffer and independent completion state.
 func (t *WSManTransport) Configure(client PoolClient, epr *wsman.EndpointReference, commandID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.client = client
 	t.epr = epr
 	t.commandID = commandID
+	t.reader = new(commandReader)
 }
 
 // CloseIdleConnections closes any idle connections in the underlying WSMan client.
