@@ -10,13 +10,13 @@
 //	    winrs.WithWorkingDirectory("C:\\temp"),
 //	)
 //	if err != nil {
-//	    log.Fatal(err)
+//	    return err
 //	}
 //	defer shell.Close(ctx)
 //
-//	proc, err := shell.Run(ctx, "dir", "/b")
+//	proc, err := shell.Run(ctx, "cmd.exe", "/c", "dir", "/b")
 //	if err != nil {
-//	    log.Fatal(err)
+//	    return err
 //	}
-//	fmt.Println(string(proc.Stdout))
+//	fmt.Println(string(proc.Stdout()))
 package winrs

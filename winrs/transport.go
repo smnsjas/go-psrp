@@ -12,8 +12,8 @@ type Transport interface {
 	// Create creates a new shell and returns its endpoint reference.
 	Create(ctx context.Context, options map[string]string, creationXML string) (*wsman.EndpointReference, error)
 
-	// Command creates a command in the shell and returns the command ID.
-	Command(ctx context.Context, epr *wsman.EndpointReference, commandID, arguments string) (string, error)
+	// Command starts the executable and returns the server-assigned command ID.
+	Command(ctx context.Context, epr *wsman.EndpointReference, executable, arguments string) (string, error)
 
 	// Send sends data to a command's input stream.
 	Send(ctx context.Context, epr *wsman.EndpointReference, commandID, stream string, data []byte) error

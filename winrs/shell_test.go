@@ -5,11 +5,16 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
 )
 
-const mockShellID = "test-shell-id"
+const (
+	mockShellID   = "test-shell-id"
+	mockCommandID = "server-id"
+	mockOutput    = "test output\n"
+)
 
 // mockTransport implements Transport for testing.
 type mockTransport struct {
@@ -49,7 +54,7 @@ func (m *mockTransport) Receive(ctx context.Context, epr *wsman.EndpointReferenc
 		return m.receiveFn(ctx, epr, cmdID)
 	}
 	return &wsman.ReceiveResult{
-		Stdout:   []byte("test output\n"),
+		Stdout:   []byte(mockOutput),
 		Stderr:   []byte{},
 		ExitCode: 0,
 		Done:     true,
@@ -147,8 +152,8 @@ func TestShell_Run(t *testing.T) {
 		t.Fatalf("Run() error = %v", err)
 	}
 
-	if string(proc.Stdout()) != "test output\n" {
-		t.Errorf("Stdout = %q, want %q", proc.Stdout(), "test output\n")
+	if string(proc.Stdout()) != mockOutput {
+		t.Errorf("Stdout = %q, want %q", proc.Stdout(), mockOutput)
 	}
 	if proc.ExitCode() != 0 {
 		t.Errorf("ExitCode = %d, want 0", proc.ExitCode())
@@ -267,6 +272,10 @@ func TestRunKeepsPartialOutputAndTerminalError(t *testing.T) {
 		calls++
 		return &wsman.ReceiveResult{Stdout: []byte("partial"), Stderr: []byte("diagnostic")}, io.ErrUnexpectedEOF
 	}}
+	transport.signalFn = func(context.Context, *wsman.EndpointReference, string, string) error {
+		t.Error("unexpected signal after incomplete response")
+		return nil
+	}
 	shell, err := NewShell(t.Context(), transport)
 	if err != nil {
 		t.Fatal(err)
@@ -280,5 +289,125 @@ func TestRunKeepsPartialOutputAndTerminalError(t *testing.T) {
 	}
 	if err := proc.Wait(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 {
 		t.Fatalf("repeated wait made %d receives and returned %v", calls, err)
+	}
+}
+
+func TestProcessCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		result                wsman.ReceiveResult
+		receiveErr, signalErr error
+	}{
+		{name: "success", result: wsman.ReceiveResult{Done: true}},
+		{name: "missing exit", result: wsman.ReceiveResult{CommandState: wsman.NsShell + "/CommandState/Done"}},
+		{name: "failed signal", result: wsman.ReceiveResult{Done: true, ExitCode: 7}, signalErr: io.ErrClosedPipe},
+		{name: "partial final output", result: wsman.ReceiveResult{Done: true, ExitCode: 1}, receiveErr: io.ErrUnexpectedEOF, signalErr: io.ErrClosedPipe},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reads, signals := 0, 0
+			transport := &mockTransport{
+				commandFn: func(context.Context, *wsman.EndpointReference, string, string) (string, error) {
+					return mockCommandID, nil
+				},
+				receiveFn: func(context.Context, *wsman.EndpointReference, string) (*wsman.ReceiveResult, error) {
+					reads++
+					if reads == 1 {
+						return &wsman.ReceiveResult{}, nil
+					}
+					tt.result.Stdout = []byte("final")
+					return &tt.result, tt.receiveErr
+				},
+				signalFn: func(_ context.Context, _ *wsman.EndpointReference, id, code string) error {
+					signals++
+					if reads != 2 || id != mockCommandID || code != wsman.SignalTerminate {
+						t.Errorf("signal after %d reads, id=%q, code=%q", reads, id, code)
+					}
+					return tt.signalErr
+				},
+			}
+			shell, err := NewShell(t.Context(), transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := shell.Run(t.Context(), "cmd.exe")
+			checkCompletion(t, p, err, tt.result, tt.receiveErr, tt.signalErr)
+			if again := p.Wait(t.Context()); again != err || signals != 1 || reads != 2 {
+				t.Errorf("second Wait returned %v, signals=%d, reads=%d", again, signals, reads)
+			}
+		})
+	}
+}
+
+func checkCompletion(t *testing.T, p *Process, err error, result wsman.ReceiveResult, receiveErr, signalErr error) {
+	t.Helper()
+	wantErr := !result.Done || receiveErr != nil || signalErr != nil
+	if (err != nil) != wantErr || p == nil {
+		t.Fatalf("Run returned %v, want error=%t", err, wantErr)
+	}
+	for _, want := range []error{receiveErr, signalErr} {
+		if want != nil && !errors.Is(err, want) {
+			t.Errorf("Run error %v lost %v", err, want)
+		}
+	}
+	if code, known := p.ExitStatus(); known != result.Done || code != result.ExitCode || string(p.Stdout()) != "final" {
+		t.Errorf("exit=(%d,%t), stdout=%q", code, known, p.Stdout())
+	}
+}
+
+func TestStartRejectsInvalidServerID(t *testing.T) {
+	shell, err := NewShell(t.Context(), &mockTransport{commandFn: func(context.Context, *wsman.EndpointReference, string, string) (string, error) {
+		return "invalid id", nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shell.Start(t.Context(), "cmd.exe"); err == nil {
+		t.Error("accepted invalid command ID")
+	}
+}
+
+func TestStreamReleasesCommandOnFinalCallbackError(t *testing.T) {
+	signals := 0
+	shell, err := NewShell(t.Context(), &mockTransport{signalFn: func(context.Context, *wsman.EndpointReference, string, string) error {
+		signals++
+		return io.ErrClosedPipe
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := shell.Start(t.Context(), "cmd.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.Stream(t.Context(), func(stdout, stderr []byte) error {
+		if string(stdout) != mockOutput || len(stderr) != 0 {
+			t.Error("unexpected stream data")
+		}
+		return io.ErrShortWrite
+	})
+	if !errors.Is(err, io.ErrShortWrite) || !errors.Is(err, io.ErrClosedPipe) || signals != 1 {
+		t.Fatalf("Stream returned %v, signals=%d", err, signals)
+	}
+	if !p.Done() || p.ExitCode() != 0 || len(p.Stdout()) != 0 {
+		t.Error("incorrect streamed result")
+	}
+	if err := p.Send(t.Context(), nil); !errors.Is(err, ErrProcessDone) {
+		t.Errorf("Send returned %v", err)
+	}
+}
+
+func TestIdleTimeoutPrecision(t *testing.T) {
+	for _, tt := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{30 * time.Minute, "PT1800S"},
+		{time.Nanosecond, "PT0.001S"},
+		{1500 * time.Millisecond, "PT1.500S"},
+		{time.Second - time.Nanosecond, "PT1S"},
+	} {
+		if got := formatDuration(tt.d); got != tt.want {
+			t.Errorf("formatDuration(%v) = %s, want %s", tt.d, got, tt.want)
+		}
 	}
 }

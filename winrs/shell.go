@@ -32,7 +32,7 @@ func WithEnvironment(env map[string]string) Option {
 	return func(c *shellConfig) { c.environment = env }
 }
 
-// WithIdleTimeout sets the shell idle timeout.
+// WithIdleTimeout sets the shell idle timeout, rounded up to milliseconds.
 // If the shell is idle for this duration, the server may close it.
 func WithIdleTimeout(d time.Duration) Option {
 	return func(c *shellConfig) { c.idleTimeout = d }
@@ -159,8 +159,14 @@ func (s *Shell) acquire(ctx context.Context) error {
 
 func (s *Shell) release() { <-s.gate }
 
-// formatDuration converts a time.Duration to ISO 8601 duration string (PTnS).
+// IdleTimeOut is an XML duration with millisecond precision (MS-WSMV Shell).
 func formatDuration(d time.Duration) string {
-	seconds := int(d.Seconds())
-	return fmt.Sprintf("PT%dS", seconds)
+	ms := d / time.Millisecond
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	if ms%1000 == 0 {
+		return fmt.Sprintf("PT%dS", ms/1000)
+	}
+	return fmt.Sprintf("PT%d.%03dS", ms/1000, ms%1000)
 }
