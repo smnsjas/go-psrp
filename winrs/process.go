@@ -51,25 +51,20 @@ func (s *Shell) Start(ctx context.Context, executable string, args ...string) (*
 		return nil, ErrInvalidExecutable
 	}
 
-	// Join args into a single string
-	arguments := strings.Join(args, " ")
-
-	// Create the command
-	// For WinRS: executable goes in <rsp:Command>, arguments in <rsp:Arguments>
-	// The wsman.Client.Command detects WinRS from ResourceURI and handles this correctly
-	returnedID, err := s.transport.Command(ctx, s.epr, executable, arguments)
+	returnedID, err := s.transport.Command(ctx, s.epr, executable, strings.Join(args, " "))
 	if err != nil {
 		return nil, fmt.Errorf("winrs: start command: %w", err)
 	}
 
-	if strings.TrimSpace(returnedID) == "" {
-		return nil, errors.New("winrs: command response omitted command ID")
+	if !wsman.ValidCommandID(returnedID) {
+		return nil, errors.New("winrs: command response is missing a valid command ID")
 	}
 	return &Process{shell: s, commandID: returnedID, receiveSlot: make(chan struct{}, 1)}, nil
 }
 
-// Wait drains output and waits for completion. Captured partial output remains
-// available if the receive fails. Later calls return the same terminal result.
+// Wait drains output and releases the completed command. Captured output
+// and any exit status remain available on error. Later calls return the
+// same terminal result without making another request.
 func (p *Process) Wait(ctx context.Context) error {
 	return p.collect(ctx, nil)
 }
@@ -106,30 +101,41 @@ func (p *Process) collect(ctx context.Context, emit func(stdout, stderr []byte) 
 		if err := ctx.Err(); err != nil {
 			return p.finish(err)
 		}
-		result, receiveErr := p.shell.transport.Receive(ctx, p.shell.epr, p.commandID)
-		var emitErr error
-		if result != nil {
-			p.recordOutput(result, emit == nil)
-			if emit != nil {
-				emitErr = emit(result.Stdout, result.Stderr)
-			}
-		}
-		if receiveErr != nil {
-			return p.finish(errors.Join(fmt.Errorf("winrs: receive output: %w", receiveErr), emitErr))
-		}
-		if emitErr != nil {
-			return p.finish(emitErr)
-		}
-		if result == nil {
-			return p.finish(errors.New("winrs: receive returned no response"))
-		}
-		if result.Done {
-			return p.finish(nil)
-		}
-		if result.CommandState == wsman.NsShell+"/CommandState/Done" {
-			return p.finish(errors.New("winrs: completed command response has no exit status"))
+		done, err := p.receive(ctx, emit)
+		if done || err != nil {
+			return p.finish(err)
 		}
 	}
+}
+
+// receive processes one poll, including any output returned alongside an error.
+func (p *Process) receive(ctx context.Context, emit func(stdout, stderr []byte) error) (bool, error) {
+	result, err := p.shell.transport.Receive(ctx, p.shell.epr, p.commandID)
+	if err != nil {
+		err = fmt.Errorf("winrs: receive output: %w", err)
+	}
+	if result == nil {
+		if err == nil {
+			err = errors.New("winrs: receive returned no response")
+		}
+		return false, err
+	}
+
+	p.recordOutput(result, emit == nil)
+	if emit != nil {
+		if emitErr := emit(result.Stdout, result.Stderr); emitErr != nil {
+			err = errors.Join(err, emitErr)
+		}
+	}
+	if !result.Done {
+		if result.CommandState != wsman.NsShell+"/CommandState/Done" && result.CommandState != "Done" {
+			return false, err
+		}
+		err = errors.Join(err, errors.New("winrs: completed command response has no exit status"))
+	}
+
+	// MS-WSMV 3.1.4.14 requires a final signal even if delivery of the last output failed.
+	return true, errors.Join(err, p.Signal(ctx, wsman.SignalTerminate))
 }
 
 func (p *Process) recordOutput(result *wsman.ReceiveResult, capture bool) {
@@ -221,6 +227,7 @@ func (p *Process) ExitStatus() (int, bool) {
 }
 
 // SetResult records a receive result supplied by an external consumer.
+// The consumer is responsible for sending the final termination signal.
 func (p *Process) SetResult(result *wsman.ReceiveResult) {
 	p.recordOutput(result, true)
 	if result.Done {
