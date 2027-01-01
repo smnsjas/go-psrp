@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -44,6 +45,23 @@ func TestValidatePaths(t *testing.T) {
 			localPath:   localPath,
 			remotePath:  "file.txt",
 			expectError: true,
+		},
+		{
+			name:        "remote_mixed_separators",
+			localPath:   localPath,
+			remotePath:  `C:\dir\../file.txt`,
+			expectError: true,
+		},
+		{
+			name:        "remote_final_parent",
+			localPath:   localPath,
+			remotePath:  `\\server\share\dir\..`,
+			expectError: true,
+		},
+		{
+			name:       "remote_filename_with_dots",
+			localPath:  localPath,
+			remotePath: `C:\dir\file..txt`,
 		},
 		{
 			name:        "remote_path_with_traversal",
@@ -139,68 +157,31 @@ func TestTransferProgress_NoCallback(t *testing.T) {
 	progress.update(100)
 }
 
-// TestTokenBucket_RateLimit verifies that the token bucket enforces the rate limit.
-func TestTokenBucket_RateLimit(t *testing.T) {
-	rate := 1024.0     // 1024 bytes/sec
-	capacity := 1024.0 // Capacity must be >= needed for Wait() to succeed
-	tb := newTokenBucket(rate, capacity)
+func TestTokenBucket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tb := newTokenBucket(1024, 1024)
+		// Starting empty, a half-capacity request takes exactly half a second.
+		start := time.Now()
+		if err := tb.wait(t.Context(), 512); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(start); elapsed != 500*time.Millisecond {
+			t.Fatalf("initial delay = %v", elapsed)
+		}
 
-	start := time.Now()
-	needed := 512
-	if err := tb.wait(t.Context(), needed); err != nil {
-		t.Fatal(err)
-	}
-	elapsed := time.Since(start)
+		// Idle time can refill at most one burst.
+		time.Sleep(2 * time.Second)
+		if err := tb.wait(t.Context(), 1024); err != nil {
+			t.Fatal(err)
+		}
+		if tb.tokens != 0 {
+			t.Fatalf("tokens after burst = %v", tb.tokens)
+		}
 
-	// Since it starts empty, first Wait(needed) should block until 'needed' tokens are generated.
-	// rate = 1024 tokens/sec. Needed = 512.
-	// Expected delay = 512 / 1024 = 0.5s.
-	expectedDelay := 500 * time.Millisecond
-	margin := 100 * time.Millisecond // Allow margin for OS scheduling and test execution time
-
-	if elapsed < expectedDelay-margin {
-		t.Errorf("Rate limit too fast. Elapsed: %v, Expected at least: ~%v", elapsed, expectedDelay-margin)
-	}
-}
-
-// TestTokenBucket_SlowStart verifies that the bucket starts empty (0 tokens).
-// This was a critical fix for v11/v14 stability.
-func TestTokenBucket_SlowStart(t *testing.T) {
-	tb := newTokenBucket(1000, 1000)
-	if tb.tokens != 0 {
-		t.Errorf("TokenBucket should start empty (0 tokens), got %f", tb.tokens)
-	}
-}
-
-// TestTokenBucket_Burst verifies capacity capping.
-func TestTokenBucket_Burst(t *testing.T) {
-	rate := 10000.0
-	capacity := 100.0
-	tb := newTokenBucket(rate, capacity)
-
-	// Wait randomly long enough to overfill
-	time.Sleep(100 * time.Millisecond)
-
-	// Force internal update by calling Wait(0) or checking state if visible.
-	// Wait(0) triggers the refill logic.
-	if err := tb.wait(t.Context(), 0); err != nil {
-		t.Fatal(err)
-	}
-
-	if tb.tokens > capacity {
-		t.Errorf("Tokens %f exceeded capacity %f", tb.tokens, capacity)
-	}
-	// Should be close to capacity (full)
-	if tb.tokens < capacity-1.0 {
-		t.Errorf("Tokens %f should be full (capacity %f)", tb.tokens, capacity)
-	}
-}
-
-func TestTokenBucketCancellation(t *testing.T) {
-	tb := newTokenBucket(1, 100)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancel()
-	if err := tb.wait(ctx, 100); err != context.DeadlineExceeded {
-		t.Fatalf("wait returned %v", err)
-	}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		defer cancel()
+		if err := tb.wait(ctx, 1024); err != context.DeadlineExceeded {
+			t.Fatalf("wait returned %v", err)
+		}
+	})
 }

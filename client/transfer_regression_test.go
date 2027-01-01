@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -210,11 +211,20 @@ func TestTransferDetectsShortLocalRead(t *testing.T) {
 	}
 }
 
-func TestRemoteTransferStagePowerShell(t *testing.T) {
+func transferPowerShell(t *testing.T) string {
+	t.Helper()
 	pwsh, err := exec.LookPath("pwsh")
+	if err != nil && runtime.GOOS == "windows" {
+		pwsh, err = exec.LookPath("powershell.exe")
+	}
 	if err != nil {
 		t.Skip("PowerShell is unavailable")
 	}
+	return pwsh
+}
+
+func TestRemoteTransferStagePowerShell(t *testing.T) {
+	pwsh := transferPowerShell(t)
 	path := filepath.Join(t.TempDir(), "destination[1]'literal")
 	stage := remoteTransferStage{destination: path, name: remoteStageTestName, owner: remoteStageTestOwner}
 	stagePath := filepath.Join(filepath.Dir(path), stage.name)
@@ -283,10 +293,7 @@ func writeTransferRanges(t *testing.T, pwsh string, stage remoteTransferStage) {
 }
 
 func TestRemoteTransferUnacknowledgedStageCleanupPowerShell(t *testing.T) {
-	pwsh, err := exec.LookPath("pwsh")
-	if err != nil {
-		t.Skip("PowerShell is unavailable")
-	}
+	pwsh := transferPowerShell(t)
 	dir := t.TempDir()
 	stage := remoteTransferStage{destination: filepath.Join(dir, "destination"), name: remoteStageTestName, owner: remoteStageTestOwner}
 	stagePath := filepath.Join(dir, stage.name)

@@ -30,7 +30,7 @@ func (c *Config) Validate() error {
 	if err := c.validateSessionLimits(); err != nil {
 		return err
 	}
-	if strings.ContainsAny(c.ConfigurationName, "/\\\x00\r\n") || c.ConfigurationName == "." || c.ConfigurationName == ".." {
+	if strings.ContainsAny(c.ConfigurationName, "/\\\x00\r\n") || c.ConfigurationName == "." || c.ConfigurationName == parentDirectory {
 		return errors.New("invalid PowerShell configuration name")
 	}
 	if c.Transport == TransportHvSocket {
