@@ -107,7 +107,7 @@ func (c *Client) prepareConnectionLocked(r *connectionRequest) (bool, error) {
 	if c.closed {
 		return false, errors.New("client is closed")
 	}
-	if r.manager != nil && r.manager != c.reconnectMgr {
+	if r.manager != nil && (r.manager != c.reconnectMgr || r.manager.cancelAttempts == nil) {
 		return false, context.Canceled
 	}
 	if c.connectionHealthyLocked() {
@@ -203,7 +203,15 @@ func (c *Client) openAndPublishSession(ctx context.Context, r connectionRequest,
 	if err == nil {
 		err = c.publishSession(ctx, r, b, pool, security)
 	}
-	// A failed reattachment never owns the remote shell.
+	// If Close or cancellation wins after reattachment, detach the shell
+	// so the owner can resume it. Never delete an existing shell here.
+	if err != nil && r.restore && pool != nil {
+		if wb, ok := b.(*powershell.WSManBackend); ok {
+			clean, stop := cleanupContext(ctx)
+			defer stop()
+			return errors.Join(err, wb.Disconnect(clean))
+		}
+	}
 	if err != nil && (!r.restore || c.IsHvSocket()) {
 		clean, stop := cleanupContext(ctx)
 		defer stop()
@@ -258,6 +266,12 @@ func (c *Client) publishSession(ctx context.Context, r connectionRequest, b powe
 		pool.InitializeAvailabilityIfNeeded()
 		pool.StartDispatchLoop()
 		c.startKeepaliveLocked()
+	}
+	if rm := c.reconnectMgr; rm != nil && rm.cancelAttempts != nil {
+		if r.manager == nil {
+			rm.cancelAttempts()
+		}
+		rm.cancelAttempts = nil
 	}
 	if c.config.Reconnect.Enabled && c.reconnectMgr == nil {
 		c.reconnectMgr = newReconnectManager(c, c.config.Reconnect)

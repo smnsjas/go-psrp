@@ -319,20 +319,21 @@ cfg := client.DefaultConfig()
 cfg.Reconnect.Enabled = true
 
 // Optional: Tune retry behavior
-cfg.Reconnect.MaxAttempts = 5              // Max retry attempts (0 = infinite)
+cfg.Reconnect.MaxAttempts = 5                 // Attempts per failed session (0 = unlimited)
 cfg.Reconnect.InitialDelay = 1 * time.Second  // Delay before first retry
 cfg.Reconnect.MaxDelay = 30 * time.Second     // Max delay cap (exponential backoff)
 cfg.Reconnect.Jitter = 0.2                    // Randomness factor (0.0-1.0)
 ```
 
-Apply these settings before connecting. Reconnection restores the session.
-It does not replay a command whose outcome is unknown.
+Set the policy before calling `client.New`. The first attempt starts when
+the monitor detects an unhealthy session. Each attempt uses `cfg.Timeout`
+and the runspace opening deadline. The delay between attempts, including
+jitter, is capped at `MaxDelay`. After the limit is reached, call `Connect`
+or `Reconnect` explicitly. A successful connection resets the budget.
 
-This is especially useful for:
-
-- **HvSocket** (PowerShell Direct) where VM pause/resume breaks connections
-- **Unstable networks** with intermittent connectivity
-- **Long-running scripts** that need to survive connection hiccups
+WSMan can reattach to a shell that the server still holds. PowerShell
+Direct opens a fresh pool, so previous variables and running pipelines
+are unavailable there. Automatic reconnection never resubmits commands.
 
 #### Command Retry (Transient Errors)
 
@@ -348,6 +349,10 @@ cfg.Retry.InitialDelay = 100 * time.Millisecond
 cfg.Retry.MaxDelay = 5 * time.Second
 ```
 
+`MaxAttempts` includes the original execution. `MaxDelay` includes jitter.
+If a retry is blocked, check `errors.Is(err, client.ErrOutcomeUnknown)`
+before deciding whether to try again.
+
 #### Circuit Breaker (Fail Fast)
 
 Prevent resource exhaustion when the server is down by failing fast:
@@ -358,6 +363,9 @@ cfg.CircuitBreaker = client.DefaultCircuitBreakerPolicy()
 cfg.CircuitBreaker.FailureThreshold = 5      // Open after 5 consecutive failures
 cfg.CircuitBreaker.ResetTimeout = 30 * time.Second // Wait 30s before probing
 ```
+
+After the reset timeout, one command at a time can probe the connection.
+Concurrent calls return `client.ErrCircuitOpen` while a probe is running.
 
 ### PowerShell Direct (HVSocket) - Windows Only
 
@@ -687,7 +695,7 @@ Direct uses a socket and reports timings without an HTTP count.
 | `-cleanup` | Remove disconnected sessions with `-list-sessions` | `false` |
 | `-recover` | Recover a saved PSRP pipeline ID with `-restore-session` | - |
 | `-async` | Detach a PowerShell `-script` with `-save-session` | `false` |
-| `-save-session` | Save session and job IDs with `-async`, `-disconnect` or `-restore-session` | - |
+| `-save-session` | Save session and job IDs with `-async`, `-disconnect` or when recovering a saved pipeline | - |
 | `-restore-session` | Restore state on the same target with a compatible transport | - |
 | `-cbt` | Enable NTLM Channel Binding Tokens (Extended Protection) | `false` |
 | `-auto-reconnect` | Enable automatic reconnection on failures | `false` |
@@ -696,8 +704,8 @@ Direct uses a socket and reports timings without an HTTP count.
 | `-logfile` | Write logs to file | stderr |
 | `-logformat` | Log output format (`text` or `json`) | `text` |
 | `-quiet` | Suppress stderr logging | `false` |
-| `-logrotate-max-size` | Max log size in MB | `10` |
-| `-logrotate-max-files` | Max log backups to keep | `5` |
+| `-logrotate-max-size` | Log rotation threshold in MiB, must be positive | `10` |
+| `-logrotate-max-files` | Maximum backups to keep, zero keeps only the active file | `5` |
 | `-copy` | Upload local file (`local=>remote`) | - |
 | `-fetch` | Download remote file (`remote=>local`) | - |
 | `-verify` | Verify transfer with SHA-256 checksums | `false` |

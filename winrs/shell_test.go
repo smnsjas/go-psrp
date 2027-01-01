@@ -368,7 +368,10 @@ func TestStartRejectsInvalidServerID(t *testing.T) {
 
 func TestStreamReleasesCommandOnFinalCallbackError(t *testing.T) {
 	signals := 0
-	shell, err := NewShell(t.Context(), &mockTransport{signalFn: func(context.Context, *wsman.EndpointReference, string, string) error {
+	shell, err := NewShell(t.Context(), &mockTransport{signalFn: func(ctx context.Context, _ *wsman.EndpointReference, _, _ string) error {
+		if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+			t.Error("final signal requires a live, bounded cleanup context")
+		}
 		signals++
 		return io.ErrClosedPipe
 	}})
@@ -379,7 +382,10 @@ func TestStreamReleasesCommandOnFinalCallbackError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = p.Stream(t.Context(), func(stdout, stderr []byte) error {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = p.Stream(ctx, func(stdout, stderr []byte) error {
+		cancel()
 		if string(stdout) != mockOutput || len(stderr) != 0 {
 			t.Error("unexpected stream data")
 		}

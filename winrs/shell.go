@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
@@ -99,24 +98,15 @@ func NewShell(ctx context.Context, transport Transport, opts ...Option) (*Shell,
 	if err != nil {
 		return nil, fmt.Errorf("winrs: create shell: %w", err)
 	}
-	if epr == nil {
-		return nil, errors.New("winrs: create shell returned no endpoint")
+	if epr.ShellID() == "" {
+		return nil, errors.New("winrs: create shell returned no unique shell ID")
 	}
-	shell := &Shell{transport: transport, epr: epr, gate: make(chan struct{}, 1)}
-	if shell.ID() == "" {
-		return nil, errors.New("winrs: create shell returned no shell ID")
-	}
-	return shell, nil
+	return &Shell{transport: transport, epr: epr, gate: make(chan struct{}, 1)}, nil
 }
 
 // ID returns the shell ID.
 func (s *Shell) ID() string {
-	for _, sel := range s.epr.Selectors {
-		if strings.EqualFold(sel.Name, "ShellId") {
-			return strings.TrimSpace(sel.Value)
-		}
-	}
-	return ""
+	return s.epr.ShellID()
 }
 
 // EPR returns the shell's endpoint reference for low-level operations.

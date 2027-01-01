@@ -4,8 +4,61 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestCircuitBreakerSingleProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := NewCircuitBreaker(&CircuitBreakerPolicy{
+			Enabled: true, FailureThreshold: 1, ResetTimeout: time.Second,
+		})
+		// The first call is still in flight when a later failure opens the circuit.
+		late, probe := make(chan struct{}), make(chan struct{})
+		go func() { _ = cb.Execute(func() error { <-late; return nil }) }()
+		synctest.Wait()
+		_ = cb.Execute(func() error { return errors.New("offline") })
+		time.Sleep(2 * time.Second)
+		go func() { _ = cb.Execute(func() error { <-probe; return nil }) }()
+		synctest.Wait()
+		if err := cb.Execute(func() error { return nil }); err != ErrCircuitOpen {
+			t.Errorf("overlapping probe returned %v", err)
+		}
+		close(late)
+		synctest.Wait()
+		if cb.State() != StateHalfOpen {
+			t.Error("old success closed the circuit")
+		}
+		close(probe)
+		synctest.Wait()
+		if cb.State() != StateClosed {
+			t.Error("probe did not close the circuit")
+		}
+	})
+}
+
+func TestCircuitBreakerDefaults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cb := NewCircuitBreaker(&CircuitBreakerPolicy{Enabled: true})
+		for i := 1; i <= 5; i++ {
+			_ = cb.Execute(func() error { return errors.New("offline") })
+			if i < 5 && cb.State() != StateClosed {
+				t.Fatalf("opened on failure %d", i)
+			}
+		}
+		if cb.State() != StateOpen {
+			t.Fatal("did not open on fifth failure")
+		}
+		time.Sleep(29 * time.Second)
+		if err := cb.Execute(func() error { return nil }); err != ErrCircuitOpen {
+			t.Fatal("reset too soon")
+		}
+		time.Sleep(time.Second)
+		if err := cb.Execute(func() error { return nil }); err != nil {
+			t.Fatalf("reset at timeout: %v", err)
+		}
+	})
+}
 
 func TestCircuitBreaker_StateTransitions(t *testing.T) {
 	// Create mock clock
@@ -158,82 +211,31 @@ func TestCircuitBreaker_Concurrency(t *testing.T) {
 	wg.Wait()
 }
 
-// TestCircuitBreaker_EventCallbacks verifies event callbacks are fired on state changes.
 func TestCircuitBreaker_EventCallbacks(t *testing.T) {
-	// Create mock clock
-	mc := newMockClock(time.Now())
-
-	// Track callbacks
-	var mu sync.Mutex
-	var stateChanges []struct{ from, to CircuitState }
-	var openCount, closeCount, halfOpenCount int
-
-	policy := &CircuitBreakerPolicy{
-		Enabled:          true,
-		FailureThreshold: 2,
-		ResetTimeout:     100 * time.Millisecond,
-		OnStateChange: func(from, to CircuitState) {
-			mu.Lock()
-			stateChanges = append(stateChanges, struct{ from, to CircuitState }{from, to})
-			mu.Unlock()
-		},
-		OnOpen: func() {
-			mu.Lock()
-			openCount++
-			mu.Unlock()
-		},
-		OnClose: func() {
-			mu.Lock()
-			closeCount++
-			mu.Unlock()
-		},
-		OnHalfOpen: func() {
-			mu.Lock()
-			halfOpenCount++
-			mu.Unlock()
-		},
-	}
-	cb := NewCircuitBreaker(policy)
-	cb.clock = mc
-
-	// 1. Two failures -> Open
-	_ = cb.Execute(func() error { return errors.New("fail") })
-	_ = cb.Execute(func() error { return errors.New("fail") })
-
-	// Wait for async callbacks
-	time.Sleep(10 * time.Millisecond)
-
-	mu.Lock()
-	if openCount != 1 {
-		t.Errorf("OnOpen called %d times, want 1", openCount)
-	}
-	if len(stateChanges) < 1 || stateChanges[0].to != StateOpen {
-		t.Errorf("Expected state change to Open, got %v", stateChanges)
-	}
-	mu.Unlock()
-
-	// 2. Advance time -> Half-Open
-	mc.Advance(150 * time.Millisecond)
-	_ = cb.Execute(func() error { return nil }) // Probe succeeds -> Closed
-
-	// Wait for async callbacks
-	time.Sleep(10 * time.Millisecond)
-
-	mu.Lock()
-	if halfOpenCount != 1 {
-		t.Errorf("OnHalfOpen called %d times, want 1", halfOpenCount)
-	}
-	if closeCount != 1 {
-		t.Errorf("OnClose called %d times, want 1", closeCount)
-	}
-	// State changes: Closed->Open, Open->HalfOpen, HalfOpen->Closed
-	if len(stateChanges) != 3 {
-		t.Errorf("Expected 3 state changes, got %d: %v", len(stateChanges), stateChanges)
-	}
-	mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		var open, halfOpen, closed int
+		changes := make(chan CircuitState, 3)
+		cb := NewCircuitBreaker(&CircuitBreakerPolicy{
+			Enabled: true, FailureThreshold: 1, ResetTimeout: time.Second,
+			OnStateChange: func(_, to CircuitState) { changes <- to },
+			OnOpen:        func() { open++ },
+			OnHalfOpen:    func() { halfOpen++ },
+			OnClose:       func() { closed++ },
+		})
+		_ = cb.Execute(func() error { return errors.New("offline") })
+		synctest.Wait()
+		if open != 1 || len(changes) != 1 || <-changes != StateOpen {
+			t.Fatal("missing open callbacks")
+		}
+		time.Sleep(time.Second)
+		_ = cb.Execute(func() error { return nil })
+		synctest.Wait()
+		if halfOpen != 1 || closed != 1 || len(changes) != 2 {
+			t.Fatal("missing recovery callbacks")
+		}
+	})
 }
 
-// TestCircuitBreaker_SuccessThreshold verifies multiple successes required before closing.
 func TestCircuitBreaker_SuccessThreshold(t *testing.T) {
 	mc := newMockClock(time.Now())
 
@@ -316,4 +318,29 @@ func TestCircuitBreaker_SuccessThreshold_Reset(t *testing.T) {
 	if cb.State() != StateClosed {
 		t.Errorf("After 3 fresh successes state = %v, want Closed", cb.State())
 	}
+}
+
+// mockClock implements Clock with manual time control (tests only)
+type mockClock struct {
+	mu      sync.Mutex
+	current time.Time
+}
+
+// Now returns the mock current time
+func (m *mockClock) Now() time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current
+}
+
+// Advance manually advances the mock clock by duration d
+func (m *mockClock) Advance(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.current = m.current.Add(d)
+}
+
+// newMockClock creates a new mock clock starting at the given time
+func newMockClock(start time.Time) *mockClock {
+	return &mockClock{current: start}
 }

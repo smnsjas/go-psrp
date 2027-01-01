@@ -138,7 +138,7 @@ func (o *options) configureLogging() (func() error, error) {
 	if envFormat := os.Getenv("PSRP_LOG_FORMAT"); format == "text" && envFormat != "" {
 		format = envFormat
 	}
-	opts := &slog.HandlerOptions{Level: parseLogLevel(o.logLevel)}
+	opts := &slog.HandlerOptions{Level: logLevels[o.logLevel]}
 	var handler slog.Handler
 	if strings.EqualFold(format, "json") {
 		handler = slog.NewJSONHandler(output, opts)
@@ -153,17 +153,10 @@ func (o *options) configureLogging() (func() error, error) {
 	}, nil
 }
 
-func parseLogLevel(level string) slog.Level {
-	switch strings.ToLower(level) {
-	case "debug":
-		return slog.LevelDebug
-	case "info":
-		return slog.LevelInfo
-	case "warn", "warning":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelDebug
-	}
+var logLevels = map[string]slog.Level{
+	"debug":   slog.LevelDebug,
+	"info":    slog.LevelInfo,
+	"warn":    slog.LevelWarn,
+	"warning": slog.LevelWarn,
+	"error":   slog.LevelError,
 }

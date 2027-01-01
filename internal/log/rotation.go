@@ -1,13 +1,15 @@
 package log
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 )
 
-// RotatingFile is a io.WriteCloser that writes to a file and rotates it when it reaches a certain size.
+// RotatingFile is an io.WriteCloser that writes to a file and rotates it when it reaches a certain size.
 type RotatingFile struct {
 	mu sync.Mutex
 
@@ -20,8 +22,12 @@ type RotatingFile struct {
 }
 
 // NewRotatingFile creates a new RotatingFile.
-// maxSize uses bytes. maxBackups is the number of old log files to keep.
+// maxSize is a positive byte limit. Records larger than maxSize stay intact.
+// maxBackups is the number of old files to keep. Zero keeps only the active log.
 func NewRotatingFile(path string, maxSize int64, maxBackups int) (*RotatingFile, error) {
+	if maxSize <= 0 || maxBackups < 0 {
+		return nil, errors.New("log size must be positive and backup count nonnegative")
+	}
 	rf := &RotatingFile{
 		path:       path,
 		maxSize:    maxSize,
@@ -42,20 +48,25 @@ func (rf *RotatingFile) open() error {
 		return fmt.Errorf("failed to create log directory: %w", err)
 	}
 
-	// Open file (0600 security: only owner can read/write)
-	f, err := os.OpenFile(rf.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	// Zero backups requires truncating the original handle. Windows
+	// append-only handles cannot truncate.
+	flags := os.O_CREATE | os.O_WRONLY
+	if rf.maxBackups > 0 {
+		flags |= os.O_APPEND
+	}
+	f, err := os.OpenFile(rf.path, flags, 0600)
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %w", err)
 	}
 
-	info, err := f.Stat()
+	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		_ = f.Close() // Best-effort close on stat failure
-		return fmt.Errorf("failed to stat log file: %w", err)
+		_ = f.Close()
+		return fmt.Errorf("failed to seek to end of log: %w", err)
 	}
 
 	rf.file = f
-	rf.size = info.Size()
+	rf.size = size
 	return nil
 }
 
@@ -64,9 +75,10 @@ func (rf *RotatingFile) Write(p []byte) (n int, err error) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
-	writeLen := int64(len(p))
-
-	if rf.size+writeLen > rf.maxSize {
+	if rf.file == nil {
+		return 0, os.ErrClosed
+	}
+	if rf.size > 0 && len(p) > 0 && int64(len(p)) > rf.maxSize-rf.size {
 		if err := rf.rotate(); err != nil {
 			return 0, fmt.Errorf("failed to rotate log: %w", err)
 		}
@@ -77,52 +89,37 @@ func (rf *RotatingFile) Write(p []byte) (n int, err error) {
 	return n, err
 }
 
-// rotate closes the current file, performs rotation, and opens a new file.
+// rotate clears the active log or moves it to the first backup.
 // Must be called with mu locked.
 func (rf *RotatingFile) rotate() error {
-	if rf.file != nil {
-		if err := rf.file.Close(); err != nil {
+	if rf.maxBackups == 0 {
+		if err := rf.file.Truncate(0); err != nil {
 			return err
 		}
-		rf.file = nil
-	}
-
-	// Rotate backups
-	// Example: maxBackups=3
-	// log.3 -> deleted
-	// log.2 -> log.3
-	// log.1 -> log.2
-	// log   -> log.1
-
-	// Delete oldest backup if it exists
-	lastBackup := fmt.Sprintf("%s.%d", rf.path, rf.maxBackups)
-	if _, err := os.Stat(lastBackup); err == nil {
-		if err := os.Remove(lastBackup); err != nil {
-			return fmt.Errorf("failed to remove old backup: %w", err)
+		if _, err := rf.file.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
+		rf.size = 0
+		return nil
 	}
 
-	// Shift existing backups
+	err := rf.file.Close()
+	rf.file = nil
+	if err != nil {
+		return err
+	}
+
+	// Rename from oldest to newest. Each move replaces the previous backup.
 	for i := rf.maxBackups - 1; i >= 1; i-- {
 		oldPath := fmt.Sprintf("%s.%d", rf.path, i)
 		newPath := fmt.Sprintf("%s.%d", rf.path, i+1)
-
-		if _, err := os.Stat(oldPath); err == nil {
-			if err := os.Rename(oldPath, newPath); err != nil {
-				return fmt.Errorf("failed to rename backup: %w", err)
-			}
+		if err := os.Rename(oldPath, newPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-
-	// Rename current log to .1
-	firstBackup := fmt.Sprintf("%s.1", rf.path)
-	if _, err := os.Stat(rf.path); err == nil {
-		if err := os.Rename(rf.path, firstBackup); err != nil {
-			return fmt.Errorf("failed to rotate current log: %w", err)
-		}
+	if err := os.Rename(rf.path, rf.path+".1"); err != nil {
+		return err
 	}
-
-	// Open new file
 	return rf.open()
 }
 

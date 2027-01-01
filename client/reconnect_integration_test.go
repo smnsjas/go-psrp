@@ -168,10 +168,9 @@ func runLongCommandWithMonitor(ctx context.Context, c *client.Client, t *testing
 
 	// Monitor health in background
 	monitorCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+	var monitor sync.WaitGroup
 	healthChanges := 0
-	go func() {
+	monitor.Go(func() {
 		lastHealth := c.Health()
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -189,10 +188,12 @@ func runLongCommandWithMonitor(ctx context.Context, c *client.Client, t *testing
 				}
 			}
 		}
-	}()
+	})
 
 	// Run a 15-second command
 	result, err := c.Execute(ctx, "1..5 | ForEach-Object { Start-Sleep 3; $_ }")
+	cancel()
+	monitor.Wait()
 	if err != nil {
 		return testResult{"LongCommand", false, fmt.Sprintf("Execute failed: %v", err)}
 	}

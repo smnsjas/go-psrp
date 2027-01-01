@@ -60,7 +60,7 @@ func (a *Adapter) context() context.Context {
 func (a *Adapter) Write(p []byte) (int, error) {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	if a.client == nil {
+	if a.client == nil || a.epr == nil {
 		return 0, errors.New("transport not configured")
 	}
 	ctx := a.context()
@@ -90,7 +90,7 @@ func (r *commandReader) read(ctx context.Context, p []byte, client WSManClient, 
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if client == nil {
+	if client == nil || epr == nil {
 		return 0, errors.New("transport not configured")
 	}
 

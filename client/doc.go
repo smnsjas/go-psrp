@@ -8,6 +8,7 @@
 //
 // # Quick Start
 //
+//	ctx := context.Background()
 //	cfg := client.DefaultConfig()
 //	cfg.Username = "administrator"
 //	cfg.Password = os.Getenv("PSRP_PASSWORD")
@@ -15,17 +16,20 @@
 //
 //	c, err := client.New("server.example.com", cfg)
 //	if err != nil {
-//	    log.Fatal(err)
+//	    log.Print(err)
+//	    return
 //	}
 //	defer c.Close(ctx)
 //
 //	if err := c.Connect(ctx); err != nil {
-//	    log.Fatal(err)
+//	    log.Print(err)
+//	    return
 //	}
 //
 //	result, err := c.Execute(ctx, "Get-Process")
 //	if err != nil {
-//	    log.Fatal(err)
+//	    log.Print(err)
+//	    return
 //	}
 //	for _, obj := range result.Output {
 //	    fmt.Println(obj)

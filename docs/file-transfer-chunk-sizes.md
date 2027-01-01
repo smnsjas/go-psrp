@@ -1,228 +1,37 @@
-# File Transfer Chunk Size Guide
+# File transfer limits
 
-This document explains the chunk size limits and optimal settings for file transfers over different transports.
+Start with the defaults. The client validates chunk size and concurrency before transferring data. Raising a server quota cannot increase these client limits.
 
-## Quick Reference
+| Transport | Default and largest chunk | Default upload workers | Default download workers | Allowed workers |
+| --- | ---: | ---: | ---: | ---: |
+| WSMan over HTTPS or HTTP | 262144 bytes (256 KiB) | 4 | 1 | 1–16 |
+| PowerShell Direct over HvSocket | 1048576 bytes (1 MiB) | 2 | 1 | 1–2 |
 
-| Transport | Default Chunk | Safe Maximum | Best For | Notes |
-|-----------|---------------|--------------|----------|-------|
-| **WSMan (HTTP/S)** | 256 KB | 256 KB | Default config | Limited by MaxEnvelopeSizeKb |
-| **HvSocket (VMBus)** | 1 MB | 2 MB | PowerShell Direct | No envelope limit |
+In the CLI, omit `-chunk-size` and `-concurrency` or set them to zero to select the defaults. Specify a positive integer in bytes for a custom chunk size. In Go, omit `client.WithChunkSize` and `client.WithMaxConcurrency` to use defaults. Passing zero to either Go option returns a validation error.
 
-## WSMan (HTTP/HTTPS) Transport
+## Examples in PowerShell
 
-### Limiting Factor: MaxEnvelopeSizeKb
-
-WinRM uses `MaxEnvelopeSizeKb` to limit SOAP envelope size:
-
-| Setting | Default | Maximum |
-|---------|---------|---------|
-| MaxEnvelopeSizeKb | 500 KB | 8192 KB (8 MB) |
-
-### Chunk Size Calculation
-
-When transferring files, the data is:
-
-1. **Read from disk** (raw bytes)
-2. **Base64 encoded** (+33% size increase)
-3. **Wrapped in PowerShell script** (~1 KB overhead)
-4. **Wrapped in SOAP envelope** (~2-3 KB overhead)
-
-**Formula:**
-
-```
-Safe chunk size = (MaxEnvelopeSizeKb × 1024 - 4096) / 1.33
-```
-
-**Examples:**
-
-| MaxEnvelopeSizeKb | Raw Chunk Size | Base64 Size | Fits? |
-|-------------------|----------------|-------------|-------|
-| 500 KB (default) | 350 KB | ~466 KB | ✅ Yes |
-| 500 KB | 400 KB | ~533 KB | ❌ Too large |
-| 1024 KB | 750 KB | ~1000 KB | ✅ Yes |
-| 8192 KB (max) | 6 MB | ~8 MB | ✅ Yes |
-
-### Configuration (Server-Side)
-
-To increase the limit on the Windows target:
+For a domain account on Windows, set `$server` to the WinRM hostname covered by the trusted server certificate. These examples use the current user's Kerberos credentials and verified HTTPS. Choose existing directories and unused destination names.
 
 ```powershell
-# View current setting
-Get-Item WSMan:\localhost\MaxEnvelopeSizeKb
-
-# Increase to 8 MB (maximum)
-Set-Item WSMan:\localhost\MaxEnvelopeSizeKb -Value 8192
-
-# Restart WinRM service
-Restart-Service WinRM
+$server = 'server.example.com'
+.\psrp-client.exe -server $server -kerberos -verify -no-overwrite -copy '.\sample.bin=>C:\Temp\sample.bin'
+.\psrp-client.exe -server $server -kerberos -verify -no-overwrite -fetch 'C:\Temp\sample.bin=>.\received.bin'
 ```
 
-Command line alternative:
+For [PowerShell Direct](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct), run on the Hyper-V host with `$vmId` set to the VM's GUID and `$guestUser` set to the guest username. Supply the guest password at the prompt. This example uses a smaller chunk and one worker.
 
-```cmd
-winrm set winrm/config @{MaxEnvelopeSizekb="8192"}
+```powershell
+.\psrp-client.exe -hvsocket -vmid $vmId -user $guestUser -chunk-size 524288 -concurrency 1 -verify -no-overwrite -copy '.\sample.bin=>C:\Temp\sample.bin'
 ```
 
-### Recommended Settings
+Quote the whole path pair. The source goes first. A remote path must be absolute. Use one transfer operation per invocation. `-verify` compares SHA-256 digests and `-no-overwrite` protects an existing destination. Both options are off by default.
 
-| Scenario | MaxEnvelopeSizeKb | Chunk Size |
-|----------|-------------------|------------|
-| Default (no config change) | 500 KB | 350 KB |
-| Performance-tuned server | 2048 KB | 1.5 MB |
-| Maximum performance | 8192 KB | 6 MB |
+## Choosing settings
 
----
+- **Envelope or memory pressure.** Try `-chunk-size 131072 -concurrency 1`. A file chunk can span multiple transport messages. WSMan advertises a 512000-byte SOAP envelope size. Encoded PSRP data and XML share that space. See [MS-WSMV MaxEnvelopeSize](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/8f26b5b8-e49d-4324-951b-6c4d6bbf3ee3). PowerShell Direct bypasses SOAP and splits upload input into pieces of at most 64 KiB.
+- **Too many connections.** Use `-concurrency 1` to reuse the connected client. Parallel transfers create separate clients for file ranges and use at most one worker per chunk. `-max-runspaces` controls pipeline concurrency within a session.
+- **Large files.** The default file limit is 1 GiB. The Go option `client.WithMaxFileSize` takes bytes. Zero restores the default and -1 disables this client limit. The CLI has no corresponding override.
+- **Timeouts.** Chunk operations default to 60 seconds. The CLI uses `-timeout` for connection setup and runs the transfer under the process context. In Go, use `client.WithChunkTimeout` for a per-chunk budget and a context deadline for the whole transfer.
 
-## HvSocket (PowerShell Direct) Transport
-
-### No SOAP Envelope Limit
-
-HvSocket bypasses HTTP entirely:
-
-```
-WSMan:          HTTP Header + SOAP Envelope + Base64 PSRP
-HvSocket:       Length Prefix (4 bytes) + Raw SOAP Envelope
-```
-
-No `MaxEnvelopeSizeKb` constraint applies!
-
-### VMBus Ring Buffer Limits
-
-HvSocket uses VMBus channels with ring buffers:
-
-| Setting | Default | Recommended | Maximum |
-|---------|---------|-------------|---------|
-| Ring Buffer Size | 1 MB | 2 MB | 4 MB |
-
-**Note:** These are per-channel buffers, not per-message limits. Large messages are automatically fragmented across the ring buffer.
-
-### Practical Limits
-
-While there's no protocol limit, practical considerations apply:
-
-| Factor | Recommendation |
-|--------|----------------|
-| Memory usage | < 16 MB per chunk |
-| PowerShell variable size | < 2 GB (practical: < 100 MB) |
-| Transfer efficiency | 1-2 MB chunks optimal |
-
-### Recommended Settings
-
-| Scenario | Chunk Size | Rationale |
-|----------|------------|-----------|
-| Default | 1 MB | Good balance of speed vs. memory |
-| High-memory VM | 2 MB | Fewer round trips |
-| Low-memory VM | 512 KB | Reduce memory pressure |
-
----
-
-## Performance Comparison
-
-Estimated transfer times for 100 MB file:
-
-| Transport | Chunk Size | Chunks | Estimated Time | Speed |
-|-----------|------------|--------|----------------|-------|
-| WSMan (default) | 256 KB | 400 | ~2 min | ~0.9 MB/s |
-| WSMan (optimized) | 350 KB | 286 | ~1.5 min | ~1.2 MB/s |
-| WSMan (max config) | 1 MB | 100 | ~50 sec | ~2 MB/s |
-| HvSocket | 1 MB | 100 | ~10 sec | ~10 MB/s |
-| HvSocket | 2 MB | 50 | ~6 sec | ~17 MB/s |
-
-**Note:** Actual performance varies based on network latency, server CPU, and disk speed.
-
----
-
-## Troubleshooting
-
-### Error: "Request size exceeded MaxEnvelopeSize quota"
-
-**Cause:** Chunk size + Base64 overhead exceeds MaxEnvelopeSizeKb.
-
-**Solution:**
-
-1. Reduce chunk size, OR
-2. Increase MaxEnvelopeSizeKb on server:
-
-   ```powershell
-   Set-Item WSMan:\localhost\MaxEnvelopeSizeKb -Value 2048
-   ```
-
-### Error: "Out of memory" during transfer
-
-**Cause:** Chunk size too large for available memory.
-
-**Solution:** Reduce chunk size:
-
-```bash
--chunk-size 262144   # 256 KB
-```
-
-### Slow transfer speeds
-
-**Causes:**
-
-1. Chunk size too small (too many round trips)
-2. MaxRunspaces set to 1 (sequential uploads)
-
-**Solution:**
-
-```bash
--chunk-size 1048576 -max-runspaces 4   # 1 MB chunks, 4 parallel
-```
-
----
-
-## CLI Usage Examples
-
-### WSMan (Default Config)
-
-```bash
-# Safe for any WinRM server (default config)
-./psrp-client -server host -tls -ntlm \
-  -copy "/tmp/file.bin=>C:\Temp\file.bin"
-```
-
-### WSMan (Performance Tuned)
-
-Requires server config: `Set-Item WSMan:\localhost\MaxEnvelopeSizeKb -Value 2048`
-
-```bash
-# Use larger chunks after configuring server
-./psrp-client -server host -tls -ntlm \
-  -chunk-size 1572864 \
-  -copy "/tmp/file.bin=>C:\Temp\file.bin"
-```
-
-### HvSocket (PowerShell Direct)
-
-```bash
-# HvSocket can use larger chunks
-./psrp-client -vm <VMID> \
-  -chunk-size 2097152 \
-  -copy "/tmp/file.bin=>C:\Temp\file.bin"
-```
-
----
-
-## Implementation Notes
-
-The `go-psrp` client uses these defaults:
-
-| Setting | Default | Configurable Via |
-|---------|---------|------------------|
-| ChunkSize | 256 KB | `-chunk-size` flag (planned), `WithChunkSize()` option |
-| MaxConcurrency | 4 | `-max-runspaces` flag |
-| ChunkTimeout | 60 seconds | `WithChunkTimeout()` option |
-| VerifyChecksum | false | `-verify` flag |
-
-Future enhancement: Transport-aware automatic chunk sizing.
-
----
-
-## References
-
-- [WinRM Quotas](https://learn.microsoft.com/en-us/windows/win32/winrm/quotas)
-- [MS-PSRP Specification](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/)
-- [Hyper-V Socket Documentation](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/user-guide/make-integration-service)
-- [VMBus Architecture](https://www.kernel.org/doc/html/latest/virt/hyperv/vmbus.html)
+For implementation details see [option validation](../client/filetransfer.go), [worker scheduling](../client/transfer_io.go), [remote transfer operations](../client/transfer_remote.go) and [CLI options](../cmd/psrp-client/options.go).

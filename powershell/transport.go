@@ -26,11 +26,8 @@ type WSManTransport struct {
 
 	reader *commandReader
 
-	// pipelineIDs maps PSRP pipeline UUIDs to WSMan command IDs.
-	// This enables MultiplexedTransport: SendPipelineData looks up
-	// the WSMan commandID so the <rsp:Stream> element gets the
-	// correct CommandId attribute, routing stdin to the right pipeline.
-	pipelineIDs sync.Map // uuid.UUID -> string (WSMan commandID)
+	// Server command IDs belong to the current endpoint. Guard both with mu.
+	pipelineIDs map[uuid.UUID]string
 }
 
 // NewWSManTransport creates a transport that bridges WSMan to io.ReadWriter.
@@ -74,7 +71,7 @@ func (t *WSManTransport) WriteContext(ctx context.Context, p []byte) (int, error
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	client, epr, id, _ := t.snapshot()
-	if client == nil {
+	if client == nil || epr == nil {
 		return 0, fmt.Errorf("transport not configured")
 	}
 	if err := ctx.Err(); err != nil {
@@ -105,7 +102,7 @@ func (t *WSManTransport) ReadContext(ctx context.Context, p []byte) (int, error)
 // Close signals the command to terminate.
 func (t *WSManTransport) Close() error {
 	client, epr, id, ctx := t.snapshot()
-	if client == nil || id == "" {
+	if client == nil || epr == nil || id == "" {
 		return nil
 	}
 	return client.Signal(ctx, epr, id, SignalTerminate)
@@ -113,7 +110,8 @@ func (t *WSManTransport) Close() error {
 
 // Configure sets the WSMan client and IDs for the transport.
 // In-flight reads finish on the previous command. Subsequent reads start
-// with an empty buffer and independent completion state.
+// with an empty buffer and independent completion state. Register pipeline
+// routes after Configure, since command IDs belong to a single shell.
 func (t *WSManTransport) Configure(client PoolClient, epr *wsman.EndpointReference, commandID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -121,6 +119,7 @@ func (t *WSManTransport) Configure(client PoolClient, epr *wsman.EndpointReferen
 	t.epr = epr
 	t.commandID = commandID
 	t.reader = new(commandReader)
+	t.pipelineIDs = nil
 }
 
 // CloseIdleConnections closes any idle connections in the underlying WSMan client.
@@ -135,13 +134,20 @@ func (t *WSManTransport) CloseIdleConnections() {
 // WSMan command ID. This must be called after wsman.Client.Command()
 // returns, so that SendPipelineData can route data with the correct CommandId.
 func (t *WSManTransport) RegisterPipeline(pipelineID uuid.UUID, commandID string) {
-	t.pipelineIDs.Store(pipelineID, commandID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pipelineIDs == nil {
+		t.pipelineIDs = make(map[uuid.UUID]string)
+	}
+	t.pipelineIDs[pipelineID] = commandID
 }
 
 // UnregisterPipeline removes the pipeline-to-commandID mapping.
 // Call this during pipeline cleanup (before or after Signal/terminate).
 func (t *WSManTransport) UnregisterPipeline(pipelineID uuid.UUID) {
-	t.pipelineIDs.Delete(pipelineID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.pipelineIDs, pipelineID)
 }
 
 // SendCommand is a no-op for WSMan transports.
@@ -186,17 +192,9 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client, epr, _, _ := t.snapshot()
-	if client == nil {
-		return fmt.Errorf("transport not configured")
-	}
-	var cmd string
-	var err error
-	if id != uuid.Nil || stream != promptStream {
-		cmd, err = t.commandForPipeline(id)
-		if err != nil {
-			return err
-		}
+	client, epr, cmd, err := t.sendTarget(id, stream)
+	if err != nil {
+		return err
 	}
 	if len(data) == 1 {
 		err = client.Send(ctx, epr, cmd, stream, data[0])
@@ -209,14 +207,21 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, 
 	return nil
 }
 
-func (t *WSManTransport) commandForPipeline(id uuid.UUID) (string, error) {
-	v, ok := t.pipelineIDs.Load(id)
+func (t *WSManTransport) sendTarget(id uuid.UUID, stream string) (PoolClient, *wsman.EndpointReference, string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.client == nil || t.epr == nil {
+		return nil, nil, "", fmt.Errorf("transport not configured")
+	}
+	if id == uuid.Nil && stream == promptStream {
+		return t.client, t.epr, "", nil
+	}
+	cmd, ok := t.pipelineIDs[id]
 	if !ok {
-		return "", fmt.Errorf("unknown pipeline %s: not registered", id)
+		return nil, nil, "", fmt.Errorf("unknown pipeline %s: not registered", id)
 	}
-	cmd, ok := v.(string)
-	if !ok || cmd == "" {
-		return "", fmt.Errorf("invalid command ID for pipeline %s", id)
+	if cmd == "" {
+		return nil, nil, "", fmt.Errorf("invalid command ID for pipeline %s", id)
 	}
-	return cmd, nil
+	return t.client, t.epr, cmd, nil
 }

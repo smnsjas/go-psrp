@@ -156,8 +156,9 @@ func (p *transferProgress) update(bytes int64) {
 	p.progressCallback(p.bytesTransferred, p.totalBytes)
 }
 
-// validatePaths performs basic validation on file paths.
-// This prevents common errors and potential security issues.
+const parentDirectory = ".."
+
+// validatePaths checks the local and remote paths before a transfer.
 func validatePaths(localPath, remotePath string) error {
 	// Validate local path
 	if localPath == "" {
@@ -166,7 +167,7 @@ func validatePaths(localPath, remotePath string) error {
 
 	// Check for directory traversal attempts in local path
 	cleanLocal := filepath.Clean(localPath)
-	if strings.Contains(localPath, "..") && cleanLocal != localPath {
+	if strings.Contains(localPath, parentDirectory) && cleanLocal != localPath {
 		return fmt.Errorf("local path contains invalid traversal: %s", localPath)
 	}
 
@@ -181,9 +182,13 @@ func validatePaths(localPath, remotePath string) error {
 		return fmt.Errorf("remote path must be absolute (e.g., C:\\path or \\\\server\\share): %s", remotePath)
 	}
 
-	// Check for directory traversal in remote path
-	if strings.Contains(remotePath, "/../") || strings.Contains(remotePath, "\\..\\") {
-		return fmt.Errorf("remote path contains invalid traversal: %s", remotePath)
+	// Windows accepts either slash, including a mixture in the same path.
+	if strings.Contains(remotePath, parentDirectory) {
+		for part := range strings.SplitSeq(strings.ReplaceAll(remotePath, "/", "\\"), "\\") {
+			if part == parentDirectory {
+				return fmt.Errorf("remote path contains invalid traversal: %s", remotePath)
+			}
+		}
 	}
 
 	return nil

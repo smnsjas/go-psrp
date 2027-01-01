@@ -10,6 +10,21 @@ import (
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
+func TestRetryDelayLimits(t *testing.T) {
+	policy := &RetryPolicy{InitialDelay: time.Second, MaxDelay: time.Millisecond}
+	if got := calculateRetryBackoff(1, policy); got != time.Millisecond {
+		t.Errorf("first delay = %v", got)
+	}
+	if got := calculateRetryBackoff(2, &RetryPolicy{}); got != 200*time.Millisecond {
+		t.Errorf("second default delay = %v", got)
+	}
+	policy.MaxDelay = 1<<63 - 1
+	policy.InitialDelay = 1 << 62
+	if got := calculateRetryBackoff(2, policy); got != policy.MaxDelay {
+		t.Errorf("overflow delay = %v", got)
+	}
+}
+
 func TestIsRetryableError(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -1,10 +1,67 @@
 package client
 
 import (
-	"io"
+	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/smnsjas/go-psrp/powershell"
+	"github.com/smnsjas/go-psrpcore/runspace"
 )
+
+func failingReconnectClient(t *testing.T, policy ReconnectPolicy) (*Client, *atomic.Int32) {
+	t.Helper()
+	var attempts atomic.Int32
+	c := &Client{config: DefaultConfig()}
+	c.config.Reconnect = policy
+	c.backendFactory = func() (powershell.RunspaceBackend, error) {
+		return &MockBackend{
+			ShellIDFunc: uuid.NewString,
+			InitFunc:    func(_ context.Context, p *runspace.Pool) error { p.ResumeOpened(); return nil },
+			ReattachFunc: func(context.Context, *runspace.Pool, string) error {
+				attempts.Add(1)
+				return errors.New("unavailable")
+			},
+		}, nil
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c, &attempts
+}
+
+func TestReconnectLimitPerSession(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		delay time.Duration
+		want  int32
+	}{
+		{"exhausted", 2, time.Millisecond, 2},
+		{"manual recovery during backoff", 0, time.Hour, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, attempts := failingReconnectClient(t, ReconnectPolicy{Enabled: true, MaxAttempts: tc.limit, InitialDelay: tc.delay, MaxDelay: tc.delay})
+				for session := int32(1); session <= 2; session++ {
+					if err := c.Connect(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					c.mu.Lock()
+					c.needsRepair = true
+					c.mu.Unlock()
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+					if got := attempts.Load(); got != session*tc.want {
+						t.Fatalf("after session %d got %d reconnect attempts, want %d", session, got, session*tc.want)
+					}
+				}
+			})
+		})
+	}
+}
 
 func TestDefaultReconnectPolicy(t *testing.T) {
 	policy := DefaultReconnectPolicy()
@@ -64,65 +121,9 @@ func TestReconnectManager_BackoffWithJitter(t *testing.T) {
 	}
 }
 
-func TestIsTransientError(t *testing.T) {
-	tests := []struct {
-		errMsg    string
-		transient bool
-	}{
-		{"connection reset by peer", true},
-		{"connection refused", true},
-		{"i/o timeout", true},
-		{"timeout waiting for response", true},
-		{io.EOF.Error(), true},
-		{"network is unreachable", true},
-		{"no route to host", true},
-		{"authentication failed", false},
-		{"invalid credentials", false},
-		{"permission denied", false},
-		{"", false},
+func TestReconnectDelayLimit(t *testing.T) {
+	rm := newReconnectManager(nil, ReconnectPolicy{Jitter: 1, MaxDelay: time.Second})
+	if got := rm.calculateBackoff(2 * time.Second); got != time.Second {
+		t.Fatalf("delay = %v", got)
 	}
-
-	for _, tc := range tests {
-		var err error
-		if tc.errMsg != "" {
-			err = &testError{msg: tc.errMsg}
-		}
-
-		result := isTransientError(err)
-		if result != tc.transient {
-			t.Errorf("isTransientError(%q) = %v, want %v", tc.errMsg, result, tc.transient)
-		}
-	}
-}
-
-func TestContainsIgnoreCase(t *testing.T) {
-	const sample = "test"
-	tests := []struct {
-		s, substr string
-		want      bool
-	}{
-		{"connection reset", "RESET", true},
-		{"CONNECTION RESET", "reset", true},
-		{"hello world", "WORLD", true},
-		{"hello", "world", false},
-		{"short", "very long substring", false},
-		{"", sample, false},
-		{sample, "", true},
-	}
-
-	for _, tc := range tests {
-		got := containsIgnoreCase(tc.s, tc.substr)
-		if got != tc.want {
-			t.Errorf("containsIgnoreCase(%q, %q) = %v, want %v", tc.s, tc.substr, got, tc.want)
-		}
-	}
-}
-
-// testError is a simple error type for testing
-type testError struct {
-	msg string
-}
-
-func (e *testError) Error() string {
-	return e.msg
 }

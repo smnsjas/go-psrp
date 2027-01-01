@@ -1,180 +1,49 @@
-# Security Best Practices for go-psrp
+# Using go-psrp securely
 
-This document outlines security considerations and best practices when using the go-psrp library.
+## Choose the endpoint and authentication method
 
-## Credentials and logging
+Start with `client.DefaultConfig()`. For a hostname, this selects WinRM over verified HTTPS on port 5986 with TLS 1.2 or newer. Use a trusted hostname covered by the server certificate. Keep `InsecureSkipVerify` false. See [Microsoft's WinRM security guidance](https://learn.microsoft.com/en-us/powershell/scripting/security/remoting/winrm-security?view=powershell-7.7) and the [client's endpoint checks](../client/endpoint.go).
 
-Avoid putting credentials in source code or command-line arguments, where they
-may be retained in shell history or process listings. Prefer a secret store,
-prompted CLI input, environment variables, or an existing Kerberos ticket.
-Avoid embedding secrets in scripts and review logging configuration before
-using debug-level logs.
+| Go setting | Behavior |
+| --- | --- |
+| `client.AuthKerberos` | Kerberos only. The CLI equivalent is `-kerberos`. Windows uses SSPI and can use the current Windows account. Other platforms require a username and a password, credential cache or keytab in the Go API. |
+| `client.AuthNegotiate` | Default. The Windows provider requires mutual Kerberos authentication. If the non-Windows provider reports missing default Kerberos configuration, explicit username and password credentials can fall back to NTLM over verified HTTPS when neither a cache nor a keytab was supplied. A failed Kerberos login does not trigger this fallback. |
+| `client.AuthNTLM` | Requires a username, password and verified HTTPS. Enable NTLM channel binding with `cfg.EnableCBT = true` or `-ntlm -cbt` in the CLI. |
+| `client.AuthBasic` | Requires a username, password and verified HTTPS. Available through the Go API. |
 
-## Security Features
-
-### TLS Configuration
-
-The client defaults to verified HTTPS and TLS 1.2 or newer:
-
-- **Minimum TLS version**: TLS 1.2
-- **Certificate validation**: Enabled by default
-- Disabling verification prevents the use of Basic, NTLM and explicit channel binding.
-
-### Authentication Options
-
-The library supports multiple authentication methods with different security characteristics:
-
-1. **Kerberos** is strict Kerberos, with no NTLM fallback. Windows uses the
-   Kerberos SSP; other platforms use the pure Go upstream Kerberos library.
-2. **Negotiate** requires a mutually authenticated Kerberos exchange on
-   Windows. If the default system Kerberos configuration is absent,
-   explicit password credentials without a cache or keytab can fall back to
-   NTLM over verified HTTPS. Use `AuthKerberos` to disallow this.
-3. **NTLM** requires verified HTTPS. Enable channel binding with `cfg.EnableCBT = true`.
-4. **Basic** requires verified HTTPS.
-
-```go
-// Windows Kerberos with the current user
-cfg := client.DefaultConfig()
-cfg.AuthType = client.AuthKerberos
-
-// Explicit NTLM over verified HTTPS
-cfg.AuthType = client.AuthNTLM
-cfg.EnableCBT = true
-cfg.UseTLS = true
-
-// Never use Basic over HTTP.
-```
-
-### Session State Protection
-
-Save state in a private, trusted directory. State files use owner-only
-permissions on Unix. On Windows, restrict the directory ACL. State holds
-session identifiers and the mapping between pipelines and remote commands.
-Use the same endpoint and configuration when restoring.
-
-```go
-err := c.SaveState("/path/to/state.json")
-```
-
-## Best Practices
-
-### 1. Always Use TLS in Production
+For example, this configuration selects the current Windows account and forbids NTLM fallback.
 
 ```go
 cfg := client.DefaultConfig()
-cfg.UseTLS = true
-cfg.Port = 5986
-cfg.InsecureSkipVerify = false  // Default, ensure cert validation
-```
-
-### 2. Use NTLM only when required
-
-```go
-cfg.AuthType = client.AuthNTLM
-cfg.EnableCBT = true  // Requires HTTPS
-cfg.UseTLS = true
-```
-
-### 3. Avoid Hardcoding Credentials
-
-Use environment variables or secure credential stores:
-
-```go
-// Good: Use environment variables
-cfg.Username = os.Getenv("PSRP_USERNAME")
-cfg.Password = os.Getenv("PSRP_PASSWORD")
-
-// Better: Use Kerberos with credential cache
 cfg.AuthType = client.AuthKerberos
-cfg.CCachePath = os.Getenv("KRB5CCNAME")
 ```
 
-### 4. Sanitize User Input
+Kerberos works over verified HTTPS. If using HTTP, the client requires Kerberos message protection. Basic, NTLM and explicit `EnableCBT` all require verified HTTPS. The default Kerberos service principal is `WSMAN/<hostname>`. If an approved alias requires a different principal, set `cfg.TargetSPN` or `-spn` to the full registered service principal and retain certificate verification against the endpoint hostname.
 
-When constructing PowerShell scripts from user input, validate and sanitize:
+[PowerShell Direct](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct) uses the local Hyper-V host and guest authentication. This client requires the VM GUID, a guest username and a password. WinRM listener and TLS options do not configure that transport.
+
+## Keep scripts separate from untrusted input
+
+`Client.Execute` runs the supplied PowerShell source. Encoding a script for transport preserves its meaning, including any commands introduced by string interpolation. Choose fixed scripts for supported operations and reject unknown choices. For example, in a function returning `(*client.Result, error)` with a connected client `c`, select the script from an allowlist.
 
 ```go
-// Avoid: Direct string interpolation
-script := fmt.Sprintf("Get-User -Name %s", userInput)  // Dangerous!
-
-// Better: Use parameters or validation
-if !isValidUsername(userInput) {
-    return errors.New("invalid username")
-}
-// Then use Execute() which handles encoding safely
-```
-
-### 5. Control Logging Verbosity
-
-In production, avoid verbose logging that might expose sensitive data:
-
-```go
-// Development
-os.Setenv("PSRP_LOG_LEVEL", "debug")
-
-// Production - minimal logging
-os.Setenv("PSRP_LOG_LEVEL", "warn")
-```
-
-### 6. Secure Session Files
-
-Protect session state files with appropriate permissions:
-
-```bash
-# Unix/Linux - state files automatically created with 0600
-chmod 600 /path/to/session-state.json
-
-# Avoid storing in world-readable locations
-# Good: /home/user/.psrp/
-# Bad:  /tmp/ (unless you control permissions)
-```
-
-### 7. Handle Errors Securely
-
-Don't expose sensitive information in error messages:
-
-```go
-result, err := client.Execute(ctx, script)
-if err != nil {
-    // Good: Generic error message
-    log.Error("Command execution failed")
-    
-    // Avoid: Exposing script content or credentials
-    // log.Errorf("Failed to run: %s", script)  // Bad!
+switch operation {
+case "time":
+    return c.Execute(ctx, "Get-Date")
+case "version":
+    return c.Execute(ctx, "$PSVersionTable.PSVersion")
+default:
+    return nil, errors.New("unsupported operation")
 }
 ```
 
-## Security Checklist
+When values must vary, use a typed interface that passes data separately, or validate a narrow type before formatting it. Avoid evaluating input with `Invoke-Expression`. See [Microsoft's script injection guidance](https://learn.microsoft.com/en-us/powershell/scripting/security/preventing-script-injection?view=powershell-7.5).
 
-- [ ] TLS enabled (`cfg.UseTLS = true`)
-- [ ] Certificate validation enabled (`cfg.InsecureSkipVerify = false`)
-- [ ] Use `AuthKerberos` when NTLM fallback must be forbidden
-- [ ] CBT enabled when using NTLM (`cfg.EnableCBT = true`)
-- [ ] Credentials not hardcoded in source code
-- [ ] Logging level appropriate for environment
-- [ ] Session state files protected (0600 permissions)
-- [ ] User input validated before use in scripts
-- [ ] Error messages don't leak sensitive data
+## Protect credentials, output and state
 
-## Reporting Security Issues
+- Use an account with the permissions needed for the task. Prefer existing Kerberos credentials or a protected secret store. When a password is required, the CLI can prompt for it. Avoid `-pass`, hardcoded secrets and secrets in `-script`. The CLI reads `PSRP_PASSWORD` before prompting, so limit its lifetime and scope if you use it.
+- Treat output, errors and diagnostic logs as sensitive. Keep debug logging off unless needed. Review log destinations and redact personal data, authentication material, identifiers and script output before sharing. A redacted configuration field cannot protect text written by a remote script.
+- Store saved [session state](../client/session_state.go) in a trusted private directory. The file contains session identifiers and recovery mappings. The client creates a private temporary file and renames it into place. On Windows, restrict the directory's access control list. Restore only files you trust, using the original target and configuration.
+- Review the outcome before retrying an operation with side effects. A timeout or lost response can occur after a server starts work. See the [saved-session recovery example](bugs/async-reconnect-failure.md).
 
-If you discover a security vulnerability, please report it to the maintainers privately before public disclosure. See SECURITY.md for contact information and our responsible disclosure policy.
-
-## Security Updates
-
-This library follows semantic versioning. Security fixes are released as patch versions and should be applied promptly:
-
-```bash
-# Check for updates
-go get -u github.com/smnsjas/go-psrp
-
-# Or pin to latest patch version
-go get github.com/smnsjas/go-psrp@latest
-```
-
-## References
-
-- [Microsoft PowerShell Remoting Protocol (MS-PSRP)](https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-psrp/)
-- [WS-Management Protocol (MS-WSMV)](https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/)
-- [OWASP Secure Coding Practices](https://owasp.org/www-project-secure-coding-practices-quick-reference-guide/)
+Report security concerns privately to the maintainers. Exclude credentials, ticket caches, private keys, session files and unredacted traces from public issues.
