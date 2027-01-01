@@ -7,7 +7,7 @@
 //
 // # Subpackages
 //
-//   - auth: Authentication handlers (Basic, NTLM)
+//   - auth: Basic, NTLM and Kerberos authentication
 //   - transport: HTTP/TLS transport layer
 //
 // # WSMan Operations
@@ -16,8 +16,9 @@
 //
 //   - Create: Open a RunspacePool shell
 //   - Command: Create a Pipeline
-//   - Send: Send PSRP fragments (stdin stream)
+//   - Send: Send PSRP fragments on stdin and host replies on pr
 //   - Receive: Get PSRP fragments (stdout stream)
-//   - Signal: Terminate pipeline or close shell
+//   - Signal: Signal or terminate a command
+//   - Disconnect, Reconnect and Connect: Manage disconnected sessions
 //   - Delete: Close RunspacePool shell
 package wsman

@@ -35,7 +35,7 @@ func TestClient_Create(t *testing.T) {
       <a:ReferenceParameters>
         <w:ResourceURI>http://schemas.microsoft.com/powershell/Microsoft.PowerShell</w:ResourceURI>
         <w:SelectorSet>
-          <w:Selector Name="ShellId">11111111-1111-1111-1111-111111111111</w:Selector>
+          <w:Selector Name="ShellID">11111111-1111-1111-1111-111111111111</w:Selector>
         </w:SelectorSet>
       </a:ReferenceParameters>
     </w:ResourceCreated>
@@ -55,6 +55,9 @@ func TestClient_Create(t *testing.T) {
 	}
 
 	// Verify EPR is valid
+	if id := epr.ShellID(); id != "11111111-1111-1111-1111-111111111111" {
+		t.Fatalf("unexpected shell ID %q", id)
+	}
 	if epr.Address == "" {
 		t.Error("EPR Address is empty")
 	}
@@ -70,6 +73,35 @@ func TestClient_Create(t *testing.T) {
 	// Verify request contained PowerShell resource URI
 	if !strings.Contains(receivedBody, ResourceURIPowerShell) {
 		t.Errorf("request missing PowerShell resource URI")
+	}
+}
+
+func TestCreateRejectsInvalidShellSelectors(t *testing.T) {
+	var missing *EndpointReference
+	if id := missing.ShellID(); id != "" {
+		t.Fatalf("nil endpoint reference returned shell ID %q", id)
+	}
+	for _, test := range []struct {
+		name      string
+		selectors string
+	}{
+		{"missing", `<Selector Name="Other">value</Selector>`},
+		{"blank", `<Selector Name="ShellId"> </Selector>`},
+		{"ambiguous", `<Selector Name="ShellId">one</Selector><Selector Name="ShellID">two</Selector>`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `<Envelope xmlns="`+NsSoap+`"><Body>
+					<ResourceCreated><ReferenceParameters><SelectorSet>`+test.selectors+`</SelectorSet>
+					</ReferenceParameters></ResourceCreated></Body></Envelope>`)
+			}))
+			defer server.Close()
+
+			client := NewClient(server.URL, transport.NewHTTPTransport())
+			if epr, err := client.Create(t.Context(), nil, ""); err == nil || epr != nil {
+				t.Fatalf("Create = %+v, %v, want nil and an error", epr, err)
+			}
+		})
 	}
 }
 
@@ -166,7 +198,8 @@ func TestClient_Receive(t *testing.T) {
             xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
   <s:Body>
     <rsp:ReceiveResponse>
-      <rsp:Stream Name="stdout" CommandId="cmd-id">dGVzdC1kYXRh</rsp:Stream>
+      <rsp:Stream Name="stdout" CommandId="cmd-id">dGVz</rsp:Stream>
+      <rsp:Stream Name="stdout" CommandId="cmd-id">dC1k&#x9;Y&#xD;&#xA;XRh </rsp:Stream>
       <rsp:CommandState CommandId="cmd-id" State="Running"/>
     </rsp:ReceiveResponse>
   </s:Body>
@@ -184,7 +217,7 @@ func TestClient_Receive(t *testing.T) {
 		t.Fatalf("Receive failed: %v", err)
 	}
 
-	// "dGVzdC1kYXRh" decodes to "test-data"
+	// XML base64Binary permits spaces, tabs and line breaks in a stream.
 	if string(result.Stdout) != "test-data" {
 		t.Errorf("stdout = %q, want %q", string(result.Stdout), "test-data")
 	}
@@ -456,6 +489,8 @@ func TestConnectWithResourceURIRequiresHandshakeResponse(t *testing.T) {
 		want    string
 	}{
 		{name: "valid", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'>aGk=</connectResponseXml>", want: "hi"},
+		{name: "whitespace", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'> Y 2\tF\r\n0 </connectResponseXml>", want: "cat"},
+		{name: "non-XML whitespace", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'>aG&#xA0;k=</connectResponseXml>"},
 		{name: "empty"},
 		{name: "invalid", payload: "<connectResponseXml xmlns='http://schemas.microsoft.com/powershell'>!</connectResponseXml>"},
 	} {

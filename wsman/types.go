@@ -1,6 +1,9 @@
 package wsman
 
-import "encoding/xml"
+import (
+	"encoding/xml"
+	"strings"
+)
 
 // EndpointReference represents a WS-Addressing Endpoint Reference (EPR).
 // It identifies the created shell instance on the server.
@@ -8,6 +11,28 @@ type EndpointReference struct {
 	Address     string     `xml:"Address"`
 	ResourceURI string     `xml:"ReferenceParameters>ResourceURI"`
 	Selectors   []Selector `xml:"ReferenceParameters>SelectorSet>Selector"`
+}
+
+// ShellID returns the shell identifier, or an empty string if the reference
+// is nil or lacks a single non-empty ShellId selector.
+func (epr *EndpointReference) ShellID() string {
+	if epr == nil {
+		return ""
+	}
+	var id string
+	for _, selector := range epr.Selectors {
+		if !strings.EqualFold(selector.Name, "ShellId") {
+			continue
+		}
+		if id != "" {
+			return ""
+		}
+		id = strings.TrimSpace(selector.Value)
+		if id == "" {
+			return ""
+		}
+	}
+	return id
 }
 
 // Selector represents a WS-Management selector.

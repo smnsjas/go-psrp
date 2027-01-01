@@ -1,6 +1,7 @@
 package wsman
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -185,6 +186,9 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 		ResourceURI: resp.ReferenceParameters.ResourceURI,
 		Selectors:   resp.ReferenceParameters.SelectorSet.Selectors,
 	}
+	if epr.ShellID() == "" {
+		return nil, errors.New("create shell: expected one non-empty ShellId selector")
+	}
 
 	if epr.ResourceURI == "" {
 		epr.ResourceURI = resourceURI
@@ -197,8 +201,8 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 }
 
 // Command creates a new command (Pipeline) in the shell and returns the command ID.
-// For PSRP: commandID is a GUID, arguments is empty (PSRP doesn't use them).
-// For WinRS: commandID is the executable, arguments are the command-line args.
+// For PSRP, pass the pipeline GUID and its first base64-encoded fragment.
+// For WinRS, pass the executable and command-line arguments.
 func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID, arguments string) (string, error) {
 	env := c.shellRequest(ActionCommand, epr)
 
@@ -399,7 +403,7 @@ func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
 		default:
 			continue
 		}
-		decoded, err := base64.StdEncoding.AppendDecode(*dst, stream.Content)
+		decoded, err := appendXMLBase64(*dst, stream.Content)
 		if err != nil {
 			decodeErrors = append(decodeErrors, &StreamDecodeError{
 				Stream: stream.Name, CommandID: commandID, Err: err,
@@ -416,6 +420,23 @@ func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
 		result.Done = true
 	}
 	return result, errors.Join(decodeErrors...)
+}
+
+// XML Schema base64Binary also allows spaces and tabs. Go already accepts
+// CR and LF, so keep the common path to one pass over the encoded bytes.
+func appendXMLBase64(dst, src []byte) ([]byte, error) {
+	data, err := base64.StdEncoding.AppendDecode(dst, src)
+	if err == nil || !bytes.ContainsAny(src, " \t") {
+		return data, err
+	}
+	src = bytes.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, src)
+	// Discard any partially decoded bytes while keeping the allocation.
+	return base64.StdEncoding.AppendDecode(data[:len(dst)], src)
 }
 
 // Signal sends a signal to a command.
@@ -650,7 +671,7 @@ func (c *Client) ConnectWithResourceURI(ctx context.Context, shellID, connectXML
 		return nil, fmt.Errorf("encode connect request: %w", err)
 	}
 	var resp struct {
-		ConnectResponseXML []string `xml:"http://schemas.microsoft.com/powershell connectResponseXml"`
+		ConnectResponseXML [][]byte `xml:"http://schemas.microsoft.com/powershell connectResponseXml"`
 	}
 	env.WithBody(body)
 	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: connectResponseElement}, &resp); err != nil {
@@ -659,13 +680,7 @@ func (c *Client) ConnectWithResourceURI(ctx context.Context, shellID, connectXML
 	if len(resp.ConnectResponseXML) != 1 {
 		return nil, errors.New("expected one connectResponseXml payload")
 	}
-	encoded := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-			return -1
-		}
-		return r
-	}, resp.ConnectResponseXML[0])
-	data, err := base64.StdEncoding.DecodeString(encoded)
+	data, err := appendXMLBase64(nil, resp.ConnectResponseXML[0])
 	if err != nil {
 		return nil, fmt.Errorf("decode connect response: %w", err)
 	}
