@@ -3,6 +3,7 @@ package powershell
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -18,6 +19,10 @@ type mockWSManClientForPool struct {
 	deleteErr    error
 	deleteCalled bool
 	deletedEPR   *wsman.EndpointReference
+	connectErr   error
+	disconnectFn func(context.Context, *wsman.EndpointReference) error
+	signals      int
+	idleClosed   bool
 }
 
 func (m *mockWSManClientForPool) Create(_ context.Context, _ map[string]string, _ string) (*wsman.EndpointReference, error) {
@@ -48,11 +53,18 @@ func (m *mockWSManClientForPool) Receive(_ context.Context, _ *wsman.EndpointRef
 	return &wsman.ReceiveResult{}, nil
 }
 
-func (m *mockWSManClientForPool) Signal(_ context.Context, _ *wsman.EndpointReference, _, _ string) error {
+func (m *mockWSManClientForPool) Signal(_ context.Context, epr *wsman.EndpointReference, command, code string) error {
+	if epr == nil || command != mockCommandID || code != wsman.SignalTerminate {
+		return errors.New("unexpected signal")
+	}
+	m.signals++
 	return nil
 }
 
-func (m *mockWSManClientForPool) Disconnect(_ context.Context, _ *wsman.EndpointReference) error {
+func (m *mockWSManClientForPool) Disconnect(ctx context.Context, epr *wsman.EndpointReference) error {
+	if m.disconnectFn != nil {
+		return m.disconnectFn(ctx, epr)
+	}
 	return nil
 }
 
@@ -61,22 +73,34 @@ func (m *mockWSManClientForPool) Reconnect(_ context.Context, _ string) error {
 }
 
 func (m *mockWSManClientForPool) Connect(_ context.Context, _ string, _ string) ([]byte, error) {
-	return nil, nil
+	return nil, m.connectErr
 }
 
-func (m *mockWSManClientForPool) CloseIdleConnections() {}
+func (m *mockWSManClientForPool) CloseIdleConnections() { m.idleClosed = true }
 
-// TestWSManBackend_ShellID verifies shell ID is returned after init.
 func TestWSManBackend_ShellID(t *testing.T) {
-	mock := &mockWSManClientForPool{
-		createEPR: dummyEPR(),
-	}
+	mock := &mockWSManClientForPool{}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
-
-	// Before init, should be empty
-	if backend.ShellID() != "" {
-		t.Errorf("ShellID before init = %q, want empty", backend.ShellID())
+	epr := dummyEPR()
+	epr.Selectors[0].Name = "ShellID"
+	backend.SetOpened(true)
+	backend.SetEPR(epr)
+	if backend.ShellID() != mockShellID {
+		t.Fatal("missing shell identifier")
+	}
+	if _, err := transport.Write([]byte("hello")); err != nil {
+		t.Error(err)
+	}
+	backend.SetEPR(&wsman.EndpointReference{})
+	if id := backend.ShellID(); id != "" {
+		t.Errorf("new endpoint retained old shell ID %q", id)
+	}
+	if _, err := transport.Write([]byte("hello")); err == nil {
+		t.Error("transport accepted a missing shell ID")
+	}
+	if err := backend.Close(t.Context()); !errors.Is(err, ErrPoolNotOpened) || mock.deleteCalled {
+		t.Errorf("close without a shell: %v, deleted=%t", err, mock.deleteCalled)
 	}
 }
 
@@ -91,7 +115,6 @@ func TestWSManBackend_Close(t *testing.T) {
 	// Manually set opened state to test close
 	backend.opened = true
 	backend.epr = dummyEPR()
-	backend.shellID = mockShellID
 
 	ctx := context.Background()
 	err := backend.Close(ctx)
@@ -172,8 +195,11 @@ func TestWSManBackend_PreparePipeline(t *testing.T) {
 		t.Error("Returned cleanup is nil")
 	}
 
-	// Verify cleanup calls Signal
 	cleanup()
+	cleanup()
+	if mock.signals != 1 {
+		t.Fatalf("cleanup sent %d termination signals, want one", mock.signals)
+	}
 }
 
 func TestWSManBackend_Disconnect(t *testing.T) {
@@ -216,22 +242,33 @@ func TestWSManBackend_Reconnect(t *testing.T) {
 }
 
 func TestWSManBackend_Reattach(t *testing.T) {
+	disconnectErr := errors.New("disconnect failed")
+	disconnects := 0
 	mock := &mockWSManClientForPool{
-		createEPR: dummyEPR(),
+		disconnectFn: func(ctx context.Context, epr *wsman.EndpointReference) error {
+			disconnects++
+			if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+				t.Error("rollback needs an independent, bounded context")
+			}
+			if epr.ResourceURI != wsman.ResourceURIPowerShell || !slices.Equal(epr.Selectors, dummyEPR().Selectors) {
+				t.Errorf("wrong rollback target: %+v", epr)
+			}
+			return disconnectErr
+		},
 	}
 	transport := NewWSManTransport(mock, nil, "")
 	backend := NewWSManBackend(mock, transport)
-
-	// dummy pool
 	pool := runspace.New(transport, uuid.New())
-
-	ctx := context.Background()
-	for range 2 {
-		if err := backend.Reattach(ctx, pool, "shell-id"); err == nil {
-			t.Fatal("empty handshake succeeded")
-		}
-		if backend.opened || backend.ShellID() != "" || backend.EPR() != nil {
-			t.Fatal("published an unverified shell")
-		}
+	mock.connectErr = errors.New("connect failed")
+	if err := backend.Reattach(t.Context(), pool, mockShellID); !errors.Is(err, mock.connectErr) || disconnects != 0 {
+		t.Fatalf("failed Connect: %v, disconnects=%d", err, disconnects)
+	}
+	mock.connectErr = nil
+	err := backend.Reattach(t.Context(), pool, mockShellID)
+	if !errors.Is(err, runspace.ErrProtocolViolation) || !errors.Is(err, disconnectErr) || disconnects != 1 {
+		t.Fatalf("invalid handshake: %v, disconnects=%d", err, disconnects)
+	}
+	if mock.deleteCalled || backend.opened || backend.ShellID() != "" || backend.EPR() != nil {
+		t.Fatal("deleted or published an unverified shell")
 	}
 }

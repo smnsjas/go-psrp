@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
 )
@@ -134,7 +135,13 @@ func (p *Process) receive(ctx context.Context, emit func(stdout, stderr []byte) 
 		err = errors.Join(err, errors.New("winrs: completed command response has no exit status"))
 	}
 
-	// MS-WSMV 3.1.4.14 requires a final signal even if delivery of the last output failed.
+	// MS-WSMV 3.1.4.14 requires a final signal even when the callback
+	// canceled the caller's context while delivering the last output.
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
 	return true, errors.Join(err, p.Signal(ctx, wsman.SignalTerminate))
 }
 

@@ -64,16 +64,24 @@ func TestWSManTransport_Configure(t *testing.T) {
 	}
 }
 
-// TestWSManTransport_Write verifies Write calls Send.
-func TestWSManTransport_Write(t *testing.T) {
-	// We need a mock that tracks Send calls
-	mock := &mockWSManClientForPool{}
-	// But mockWSManClientForPool.Send is a stub returning nil.
-	// We just want to ensure it compiles and runs without panic for now
-	// as we test deeper logic in TestWSManTransport_Write_Success
-	transport := NewWSManTransport(mock, nil, "cmd-1")
-	if transport == nil {
-		t.Error("Transport is nil")
+func TestMissingEndpoint(t *testing.T) {
+	mock := &mockTransportClient{receiveFunc: func(context.Context, *wsman.EndpointReference, string) (*wsman.ReceiveResult, error) {
+		return &wsman.ReceiveResult{Stdout: []byte("unexpected")}, nil
+	}}
+	tr := NewWSManTransport(mock, nil, mockCommandID)
+	for _, rw := range []io.ReadWriter{tr, NewAdapter(mock, nil, mockCommandID)} {
+		if n, err := rw.Read(make([]byte, 1)); err == nil || n != 0 {
+			t.Errorf("%T read without endpoint: %d, %v", rw, n, err)
+		}
+		if n, err := rw.Write([]byte("input")); err == nil || n != 0 {
+			t.Errorf("%T write without endpoint: %d, %v", rw, n, err)
+		}
+	}
+	if err := tr.SendHostResponse(t.Context(), uuid.Nil, [][]byte{{1}}); err == nil {
+		t.Error("sent a pool reply without an endpoint")
+	}
+	if err := tr.Close(); err != nil {
+		t.Errorf("closing unconfigured transport: %v", err)
 	}
 }
 
@@ -146,21 +154,20 @@ func TestWSManTransport_Read_Success(t *testing.T) {
 }
 
 func TestWSManTransport_Close(t *testing.T) {
-	mock := &mockTransportClient{
-		// Default mock returns nil for everything relevant (Disconnect, Delete, Signal)
-	}
-	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
-	err := transport.Close()
-	if err != nil {
-		t.Errorf("Close failed: %v", err)
+	mock := &mockTransportClient{}
+	transport := NewWSManTransport(mock, dummyEPR(), mockCommandID)
+	if err := transport.Close(); err != nil || mock.signals != 1 {
+		t.Errorf("Close returned %v, signals=%d", err, mock.signals)
 	}
 }
 
 func TestWSManTransport_CloseIdleConnections(t *testing.T) {
 	mock := &mockTransportClient{}
 	transport := NewWSManTransport(mock, dummyEPR(), "cmd-1")
-	// Just ensure it doesn't panic
 	transport.CloseIdleConnections()
+	if !mock.idleClosed {
+		t.Error("idle connections were not closed")
+	}
 }
 
 func TestPipeline_Methods(t *testing.T) {
@@ -255,31 +262,25 @@ func TestWSManTransport_SendPipelineData(t *testing.T) {
 	}
 }
 
-// TestWSManTransport_RegisterUnregister verifies the pipeline ID lifecycle.
 func TestWSManTransport_RegisterUnregister(t *testing.T) {
 	transport := NewWSManTransport(&mockWSManClientForPool{}, dummyEPR(), "")
 	pipelineID := uuid.New()
-	cmdID := "CMD-123"
-
-	// Register
-	transport.RegisterPipeline(pipelineID, cmdID)
-
-	// Verify registered
-	val, ok := transport.pipelineIDs.Load(pipelineID)
-	if !ok {
-		t.Fatal("pipeline not found after Register")
+	data := []byte("pipeline input")
+	transport.RegisterPipeline(pipelineID, mockCommandID)
+	if err := transport.SendPipelineData(pipelineID, data); err != nil {
+		t.Fatal(err)
 	}
-	if val.(string) != cmdID {
-		t.Errorf("commandID = %q, want %q", val, cmdID)
-	}
-
-	// Unregister
 	transport.UnregisterPipeline(pipelineID)
+	if err := transport.SendPipelineData(pipelineID, data); err == nil {
+		t.Error("sent input after unregister")
+	}
 
-	// Verify removed
-	_, ok = transport.pipelineIDs.Load(pipelineID)
-	if ok {
-		t.Error("pipeline still present after Unregister")
+	transport.RegisterPipeline(pipelineID, mockCommandID)
+	next := dummyEPR()
+	next.Selectors[0].Value = "another-shell"
+	transport.Configure(&mockWSManClientForPool{}, next, "")
+	if err := transport.SendPipelineData(pipelineID, data); err == nil {
+		t.Error("sent a previous shell's command ID to the new shell")
 	}
 }
 

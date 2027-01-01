@@ -45,7 +45,6 @@ type WSManBackend struct {
 
 	client    PoolClient
 	epr       *wsman.EndpointReference
-	shellID   string // Kept for ShellID() compatibility and Reconnect
 	opened    bool
 	closed    bool
 	transport *WSManTransport // Reference to the transport for configuration
@@ -65,16 +64,16 @@ func NewWSManBackend(client PoolClient, transport *WSManTransport) *WSManBackend
 }
 
 // SetEPR sets the EndpointReference (used for cloning/worker creation).
+// A missing or ambiguous shell selector clears the current endpoint.
 func (b *WSManBackend) SetEPR(epr *wsman.EndpointReference) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if epr.ShellID() == "" {
+		epr = nil
+	}
 	b.epr = epr
-	// Extract ShellID from selectors if present
-	for _, s := range epr.Selectors {
-		if strings.EqualFold(s.Name, shellIDSelector) {
-			b.shellID = s.Value
-			break
-		}
+	if b.transport != nil {
+		b.transport.Configure(b.client, epr, "")
 	}
 }
 
@@ -83,6 +82,12 @@ func (b *WSManBackend) SetOpened(opened bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.opened = opened
+}
+
+// Cloned backends can receive the open flag and endpoint in either order.
+// The caller holds b.mu.
+func (b *WSManBackend) hasShell() bool {
+	return b.opened && b.epr != nil
 }
 
 // SetResourceURI sets the WSMan ResourceURI (e.g. for JEA endpoints).
@@ -103,7 +108,7 @@ func (b *WSManBackend) SetIdleTimeout(duration string) {
 func (b *WSManBackend) ShellID() string {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.shellID
+	return b.epr.ShellID()
 }
 
 // EPR returns the EndpointReference for this pool.
@@ -131,7 +136,7 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 	if b.closed {
 		return ErrPoolClosed
 	}
-	if b.opened {
+	if b.hasShell() {
 		return nil // Already opened
 	}
 
@@ -143,7 +148,8 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 	creationXML := base64.StdEncoding.EncodeToString(frags)
 
 	// 2. Create WSMan Shell
-	// Add protocolversion option as required by PSRP
+	// Match PowerShell's lowercase startup option and go-psrpcore's
+	// SESSION_CAPABILITY. The older MS-PSRP Create table ends at 2.2.
 	options := map[string]string{
 		"protocolversion": "2.3",
 	}
@@ -160,30 +166,19 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 		return err
 	}
 
-	if epr == nil {
-		return errors.New("create returned no endpoint reference")
+	if epr.ShellID() == "" {
+		return errors.New("create returned no unique ShellId")
 	}
 	epr.ResourceURI = b.resourceURI
 	b.transport.Configure(b.client, epr, "")
-	var shell string
-	for _, sel := range epr.Selectors {
-		if sel.Name == shellIDSelector {
-			shell = sel.Value
-			break
-		}
-	}
-	if shell == "" {
-		err = errors.New("create returned no ShellId")
-	} else {
-		pool.SkipHandshakeSend = true
-		err = pool.Open(ctx)
-	}
-	if err != nil {
+	pool.SkipHandshakeSend = true
+	if err := pool.Open(ctx); err != nil {
+		b.transport.Configure(nil, nil, "")
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		return errors.Join(err, b.client.Delete(cleanup, epr))
 	}
-	b.epr, b.shellID, b.opened = epr, shell, true
+	b.epr, b.opened = epr, true
 	return nil
 }
 
@@ -192,7 +187,7 @@ func (b *WSManBackend) Close(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if !b.opened {
+	if !b.hasShell() {
 		return ErrPoolNotOpened
 	}
 	if b.closed {
@@ -230,7 +225,7 @@ func (b *WSManBackend) Disconnect(ctx context.Context) error {
 	if b.closed {
 		return ErrPoolClosed
 	}
-	if !b.opened {
+	if !b.hasShell() {
 		return ErrPoolNotOpened
 	}
 
@@ -279,16 +274,26 @@ func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellI
 	if err != nil {
 		return fmt.Errorf("wsman connect: %w", err)
 	}
-	if err = pool.ProcessConnectResponse(data); err != nil {
-		return fmt.Errorf("process connect response: %w", err)
-	}
+	// Connect attached an existing shell. If PSRP negotiation fails, detach
+	// it again so the owner can retry without losing the running commands.
 	epr := &wsman.EndpointReference{ResourceURI: b.resourceURI, Selectors: []wsman.Selector{{Name: shellIDSelector, Value: shellID}}}
+	rollback := func(cause error) error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := b.client.Disconnect(cleanup, epr); err != nil {
+			return errors.Join(cause, fmt.Errorf("disconnect after failed reattach: %w", err))
+		}
+		return cause
+	}
+	if err = pool.ProcessConnectResponse(data); err != nil {
+		return rollback(fmt.Errorf("process connect response: %w", err))
+	}
 	b.transport.Configure(b.client, epr, "")
 	if _, err := pool.ReceiveApplicationPrivateData(ctx); err != nil {
-		return fmt.Errorf("finish WSMan connect: %w", err)
+		b.transport.Configure(nil, nil, "")
+		return rollback(fmt.Errorf("finish WSMan connect: %w", err))
 	}
-	b.epr = epr
-	b.shellID, b.opened = shellID, true
+	b.epr, b.opened = epr, true
 	return nil
 }
 
@@ -297,7 +302,7 @@ func (b *WSManBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	if !b.opened {
+	if !b.hasShell() {
 		return nil, nil, ErrPoolNotOpened
 	}
 	if b.closed {
