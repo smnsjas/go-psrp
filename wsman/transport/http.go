@@ -243,39 +243,46 @@ func (t *HTTPTransport) ensureHTTPTransport() *http.Transport {
 
 // Post sends a SOAP request and returns the response body.
 func (t *HTTPTransport) Post(ctx context.Context, url string, body []byte) ([]byte, error) {
+	data, _, err := t.PostWithStatus(ctx, url, body)
+	return data, err
+}
+
+// PostWithStatus also returns the HTTP status code, or zero if no response
+// was received. This distinguishes No Content from an empty SOAP envelope.
+func (t *HTTPTransport) PostWithStatus(ctx context.Context, url string, body []byte) ([]byte, int, error) {
 	if t.closed.Load() {
-		return nil, net.ErrClosed
+		return nil, 0, net.ErrClosed
 	}
 	if t.proxyErr != nil {
-		return nil, t.proxyErr
+		return nil, 0, t.proxyErr
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("transport: failed to create request: %w", err)
+		return nil, 0, fmt.Errorf("transport: failed to create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", ContentTypeSOAP)
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("transport: request failed: %w", err)
+		return nil, 0, fmt.Errorf("transport: request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	status := resp.StatusCode
 	if status < 200 || (status >= 300 && status < 400) ||
 		status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return nil, &HTTPStatusError{StatusCode: status}
+		return nil, status, &HTTPStatusError{StatusCode: status}
 	}
 	respBody, err := ReadResponseBody(resp, MaxEnvelopeSize)
 	if err != nil {
-		return nil, fmt.Errorf("transport: failed to read response: %w", err)
+		return nil, status, fmt.Errorf("transport: failed to read response: %w", err)
 	}
 	if status >= 400 {
-		return respBody, &HTTPStatusError{StatusCode: status}
+		return respBody, status, &HTTPStatusError{StatusCode: status}
 	}
 
-	return respBody, nil
+	return respBody, status, nil
 }
 
 // Client returns the underlying HTTP client for configuration before first use.

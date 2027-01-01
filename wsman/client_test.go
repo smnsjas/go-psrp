@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/smnsjas/go-psrp/wsman/transport"
@@ -254,6 +255,49 @@ func TestClient_Delete(t *testing.T) {
 
 	if !strings.Contains(receivedBody, ActionDelete) {
 		t.Errorf("request missing Delete action")
+	}
+}
+
+func TestReceiveNoContent(t *testing.T) {
+	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
+	<Body><ReceiveResponse xmlns="` + NsShell + `"><Stream Name="stdout">YQ==</Stream></ReceiveResponse></Body></Envelope>`
+	for _, tc := range []struct {
+		name, command        string
+		first, second, polls int
+		wantData             bool
+	}{
+		{"shell", "", 204, 200, 2, true},
+		{"repeated", "", 204, 204, 2, false},
+		{"command", "cmd", 204, 200, 1, false},
+		{"empty OK", "", 200, 200, 1, false},
+		{"server error", "", 500, 200, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var polls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if polls.Add(1) == 1 {
+					w.WriteHeader(tc.first)
+					return
+				}
+				w.WriteHeader(tc.second)
+				if tc.second == http.StatusOK {
+					_, _ = io.WriteString(w, reply)
+				}
+			}))
+			defer server.Close()
+			client := NewClient(server.URL, transport.NewHTTPTransport())
+			result, err := client.Receive(t.Context(), dummyEPR(), tc.command)
+			if tc.wantData {
+				if err != nil || result == nil || string(result.Stdout) != "a" {
+					t.Fatalf("receive = %+v, %v", result, err)
+				}
+			} else if err == nil || result != nil {
+				t.Fatalf("unexpected success: %+v, %v", result, err)
+			}
+			if got := int(polls.Load()); got != tc.polls {
+				t.Fatalf("polls = %d, want %d", got, tc.polls)
+			}
+		})
 	}
 }
 

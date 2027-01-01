@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"io"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,8 +12,7 @@ import (
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
-// TestExecuteStream_Streaming verifies that output is received as it is produced,
-// not all at once at the end.
+// Verify each output is available before the server sends the next record.
 func TestExecuteStream_Streaming(t *testing.T) {
 	// Setup mock backend
 	pr, pw := io.Pipe()
@@ -35,72 +33,31 @@ func TestExecuteStream_Streaming(t *testing.T) {
 	}
 	c.psrpPool.ResumeOpened()
 
-	// Channels to coordinate test timing
-	firstOutputReceived := make(chan struct{})
-
-	// Start ExecuteStream
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer func() { _ = pw.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-
-	stream, err := c.ExecuteStream(ctx, "echo 1; sleep 1; echo 2")
+	stream, err := c.ExecuteStream(ctx, "echo 1; echo 2")
 	if err != nil {
-		t.Fatalf("ExecuteStream failed: %v", err)
+		t.Fatal(err)
 	}
-
-	// Consumer goroutine
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		count := 0
-		for {
-			select {
-			case _, ok := <-stream.Output:
-				if !ok {
-					return
-				}
-				count++
-				if count == 1 {
-					close(firstOutputReceived)
-				}
-			case <-stream.Errors:
-			case <-stream.Warnings:
-			case <-stream.Verbose:
-			case <-stream.Debug:
-			case <-stream.Progress:
-			case <-stream.Information:
+	server := pipelineFixture{pw, stream.pipeline.ID()}
+	for _, want := range []int32{1, 2} {
+		sendOutput(t, server, want)
+		select {
+		case msg, ok := <-stream.Output:
+			if !ok || msg == nil {
+				t.Fatal("stream closed before output")
 			}
+			got, err := stream.Decode(msg.Data)
+			if err != nil || len(got) != 1 || got[0] != want {
+				t.Fatalf("output %v, %v, want %d", got, err, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
-	}()
-
-	// Producer goroutine (simulating server)
-	go func() {
-		defer func() { _ = pw.Close() }()
-		// 1. Send first output
-		sendOutput(t, pipelineFixture{pw, stream.pipeline.ID()}, int32(1))
-
-		// 2. Wait a bit (simulate delay between outputs)
-		// Real test: if consumer gets first output before second is sent, it's streaming!
-		time.Sleep(50 * time.Millisecond)
-
-		// 3. Send second output
-		sendOutput(t, pipelineFixture{pw, stream.pipeline.ID()}, int32(2))
-
-		// 4. Complete
-		sendState(t, pipelineFixture{pw, stream.pipeline.ID()}, messages.PipelineStateCompleted)
-	}()
-
-	// Verify we got the first output
-	select {
-	case <-firstOutputReceived:
-		// Good, we got output while "server" was still sending
-	case <-time.After(2 * time.Second):
-		t.Fatal("Timeout waiting for first output")
 	}
-
-	// Wait for completion
+	sendState(t, server, messages.PipelineStateCompleted)
 	if err := stream.Wait(); err != nil {
-		t.Errorf("Wait() failed: %v", err)
+		t.Fatal(err)
 	}
-	wg.Wait()
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -329,8 +330,20 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	return nil
 }
 
+var errNoContent = errors.New("missing SOAP envelope (HTTP 204)")
+
 // Receive retrieves output from a command's output streams.
 func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
+	result, err := c.receive(ctx, epr, commandID)
+	// After Connect, Windows can answer the first shell poll with HTTP 204
+	// before APPLICATION_PRIVATE_DATA is ready. Allow one fresh poll only.
+	if commandID == "" && epr.ResourceURI != ResourceURIWinRS && errors.Is(err, errNoContent) {
+		return c.receive(ctx, epr, commandID)
+	}
+	return result, err
+}
+
+func (c *Client) receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
 	env := c.shellRequest(ActionReceive, epr)
 	env.WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
 
@@ -453,7 +466,10 @@ func (c *Client) receiveEnvelope(ctx context.Context, req *request, expected xml
 	budget := min(req.timeout, math.MaxInt64-networkDelay) + networkDelay
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	respBody, postErr := c.transport.Post(ctx, c.endpoint, body)
+	respBody, status, postErr := c.transport.PostWithStatus(ctx, c.endpoint, body)
+	if status == http.StatusNoContent && req.Header.Action.Value == ActionReceive && postErr == nil && len(respBody) == 0 {
+		return errNoContent
+	}
 	if len(respBody) > limit {
 		return fmt.Errorf("%w: SOAP envelope exceeds %d bytes", transport.ErrResponseTooLarge, limit)
 	}
