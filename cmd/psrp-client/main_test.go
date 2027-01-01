@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	copyFlag    = "-copy"
-	scriptFlag  = "-script"
-	cleanupFlag = "-cleanup"
+	copyFlag           = "-copy"
+	scriptFlag         = "-script"
+	cleanupFlag        = "-cleanup"
+	saveSessionFlag    = "-save-session"
+	restoreSessionFlag = "-restore-session"
+	stateFile          = "example.json"
 )
 
 func TestCLITransferHelp(t *testing.T) {
@@ -40,6 +43,7 @@ func TestCLITransferHelp(t *testing.T) {
 
 func TestCLIRejectsInvalidSettingsBeforeConnection(t *testing.T) {
 	const (
+		wsmanRequired    = "require WSMan"
 		dateScript       = "Get-Date"
 		copySpec         = `./local=>C:\Temp\file`
 		chunkFlag        = "-chunk-size"
@@ -54,10 +58,18 @@ func TestCLIRejectsInvalidSettingsBeforeConnection(t *testing.T) {
 		args []string
 		want string
 	}{
+		{"unrecognized argument", []string{"stray", scriptFlag, dateScript}, "positional arguments"},
+		{"ignored save", []string{saveSessionFlag, stateFile, scriptFlag, dateScript}, "-save-session requires"},
+		{"disconnect and save", []string{"-disconnect", saveSessionFlag, stateFile, scriptFlag, dateScript}, missingServer},
+		{"async save", []string{"-async", saveSessionFlag, stateFile, scriptFlag, dateScript}, missingServer},
+		{"save restored", []string{restoreSessionFlag, stateFile, saveSessionFlag, stateFile}, missingServer},
+		{"WinRS over Hyper-V", []string{hvSocketFlag, "-cmd", scriptFlag, dateScript}, wsmanRequired},
+		{"events over Hyper-V", []string{hvSocketFlag, subscribeFlag, subscribeQuery}, wsmanRequired},
+		{"unused VM ID", []string{"-vmid", "unused"}, "-vmid requires"},
 		{"invalid chunk size", []string{copyFlag, copySpec, chunkFlag, "-1"}, "Invalid transfer settings"},
 		{"integer chunk size", []string{copyFlag, copySpec, chunkFlag, "1MB"}, "invalid value"},
 		{"valid transfer shape", []string{copyFlag, copySpec, chunkFlag, "262144"}, missingServer},
-		{"restore target required", []string{"-restore-session", "example.json"}, missingServer},
+		{"restore target required", []string{restoreSessionFlag, stateFile}, missingServer},
 		{"recovery requires state", []string{"-recover", "some-id"}, "-recover requires -restore-session"},
 		{"replay opt in", []string{scriptFlag, dateScript, "-retry-attempts", "2"}, "and -idempotent"},
 		{"invalid concurrency", []string{concurrencyFlag, "-1"}, concurrencyUsage},

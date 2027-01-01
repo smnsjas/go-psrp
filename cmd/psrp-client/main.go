@@ -78,6 +78,11 @@ func run(args []string) (status int) {
 		}
 		return 2
 	}
+	// flag stops at the first positional argument, leaving any later flags unread.
+	if flags.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "Unexpected positional arguments. Pass the command as one quoted -script value.")
+		return 2
+	}
 	if status := o.validate(); status != 0 {
 		return status
 	}
