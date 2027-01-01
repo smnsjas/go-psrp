@@ -771,6 +771,13 @@ literally. The upload uses 128 KiB chunks, below the 256 KiB WSMan limit.
 For `cmd.exe` commands over WSMan, `-cmd` selects WinRS and `-script`
 supplies the command. The client runs it through `cmd.exe /c`.
 
+The server can finish a command without reporting an exit code. WinRS
+releases the command and returns an error matching `winrs.ErrCommandFailed`
+in that case. Low-level callers can use `wsman.ReceiveResult.Completed()`
+and `ExitStatus()` to distinguish completion from a known status, including
+a real exit code of -1. Use named fields in `ReceiveResult` literals to
+accommodate the new `ExitCodeMissing` field.
+
 ```sh
 ./psrp-client -server server.example.com -user 'EXAMPLE\alice' -ntlm \
     -cmd -script 'dir /b C:\Windows'
@@ -829,6 +836,15 @@ test environment, set `PSRP_LIVE_INTEGRATION=1`, `PSRP_TEST_USER` and
 verified HTTPS, or `PSRP_TEST_VMID` and optionally `PSRP_TEST_DOMAIN` for
 PowerShell Direct on Windows. Only set `PSRP_MANUAL_RESTART=1` when planning
 a manual WinRM service restart on that test server.
+
+For a live WMI check, use the WinRM settings above with an account allowed
+to subscribe to process events. Set `PSRP_TEST_DOMAIN` if needed for NTLM.
+The test subscribes over verified HTTPS, starts one short-lived `cmd.exe`
+on the test server, matches the process and parent IDs and unsubscribes.
+
+```sh
+go test -tags=integration -count=1 -run '^TestWMIProcessStart$' ./client
+```
 
 ## Error Handling
 

@@ -12,11 +12,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/smnsjas/go-psrp/winrs"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
-const winrsFixtureOutput = `<rsp:ReceiveResponse><rsp:Stream Name="stdout">b3V0</rsp:Stream></rsp:ReceiveResponse>`
+const (
+	winrsCommandID      = "22222222-2222-2222-2222-222222222222"
+	winrsExpectedOutput = "out"
+	winrsStdout         = `<rsp:Stream Name="stdout" CommandId="` + winrsCommandID + `">b3V0</rsp:Stream>`
+	winrsFixtureOutput  = `<rsp:ReceiveResponse>` + winrsStdout + `</rsp:ReceiveResponse>`
+)
 
 func newWinRSFixture(t *testing.T, receive func(http.ResponseWriter, *http.Request) string) (*Client, *atomic.Int32) {
 	t.Helper()
@@ -36,13 +42,15 @@ func newWinRSFixture(t *testing.T, receive func(http.ResponseWriter, *http.Reque
 			body = `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">shell</Selector>` +
 				`</SelectorSet></ReferenceParameters></ResourceCreated>`
 		case wsman.ActionCommand:
-			body = `<rsp:CommandResponse><rsp:CommandId>22222222-2222-2222-2222-222222222222</rsp:CommandId>` +
+			body = `<rsp:CommandResponse><rsp:CommandId>` + winrsCommandID + `</rsp:CommandId>` +
 				`</rsp:CommandResponse>`
 		case wsman.ActionReceive:
 			body = receive(w, r)
 			if body == "" {
 				return
 			}
+		case wsman.ActionSignal:
+			body = `<rsp:SignalResponse/>`
 		case wsman.ActionDelete:
 			deletes.Add(1)
 			body = `<DeleteResponse />`
@@ -124,8 +132,8 @@ func TestWinRSKeepsValidPartialOutputOnCorruptReceive(t *testing.T) {
 	for _, streamed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", streamed), func(t *testing.T) {
 			client, deletes := newWinRSFixture(t, func(http.ResponseWriter, *http.Request) string {
-				return `<rsp:ReceiveResponse><rsp:Stream Name="stdout">b3V0</rsp:Stream>` +
-					`<rsp:Stream Name="stderr">!</rsp:Stream></rsp:ReceiveResponse>`
+				return `<rsp:ReceiveResponse>` + winrsStdout +
+					`<rsp:Stream Name="stderr" CommandId="` + winrsCommandID + `">!</rsp:Stream></rsp:ReceiveResponse>`
 			})
 			var stdout string
 			var err error
@@ -146,10 +154,21 @@ func TestWinRSKeepsValidPartialOutputOnCorruptReceive(t *testing.T) {
 				}
 			}
 			var corrupt *wsman.StreamDecodeError
-			if stdout != "out" || !errors.As(err, &corrupt) || deletes.Load() != 1 {
+			if stdout != winrsExpectedOutput || !errors.As(err, &corrupt) || deletes.Load() != 1 {
 				t.Fatalf("partial stdout=%q, error=%v, deletes=%d", stdout, err, deletes.Load())
 			}
 		})
+	}
+}
+
+func TestWinRSNoExitCode(t *testing.T) {
+	client, deletes := newWinRSFixture(t, func(http.ResponseWriter, *http.Request) string {
+		return `<rsp:ReceiveResponse>` + winrsStdout + `<rsp:CommandState CommandId="` + winrsCommandID +
+			`" State="` + wsman.NsShell + `/CommandState/Done"/></rsp:ReceiveResponse>`
+	})
+	result, err := client.ExecuteCmd(t.Context(), "test")
+	if !errors.Is(err, winrs.ErrCommandFailed) || result == nil || result.ExitCode != -1 || result.Stdout != winrsExpectedOutput || deletes.Load() != 1 {
+		t.Fatalf("result=%+v error=%v deletes=%d", result, err, deletes.Load())
 	}
 }
 

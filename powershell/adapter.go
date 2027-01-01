@@ -114,7 +114,7 @@ func (r *commandReader) read(ctx context.Context, p []byte, client WSManClient, 
 		if result == nil {
 			return 0, errors.New("wsman receive: missing response")
 		}
-		r.done = result.Done || result.CommandState == wsman.NsShell+"/CommandState/Done" || result.CommandState == "Done"
+		r.done = result.Completed()
 		if len(result.Stdout) == 0 {
 			// An operation timeout is an empty poll (MS-WSMV 3.1.4.14).
 			continue

@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,8 +100,24 @@ type ReceiveResult struct {
 	Stdout       []byte
 	Stderr       []byte
 	CommandState string
-	ExitCode     int
-	Done         bool
+	ExitCode     int  // -1 if the final response omitted the exit code.
+	Done         bool // The server reported completion, even without an exit code.
+
+	// ExitCodeMissing distinguishes a missing final status from a real -1.
+	// A transport setting Done and ExitCode alone supplies a known status.
+	ExitCodeMissing bool
+}
+
+// Completed reports whether the command finished. It also recognizes
+// transports that set only the textual state.
+func (r *ReceiveResult) Completed() bool {
+	return r.Done || r.CommandState == NsShell+"/CommandState/Done" || r.CommandState == "Done"
+}
+
+// ExitStatus reports the final exit code and whether the server supplied it.
+// A running command can have a provisional exit code, which is ignored.
+func (r *ReceiveResult) ExitStatus() (int, bool) {
+	return r.ExitCode, r.Done && !r.ExitCodeMissing
 }
 
 // Create creates a new shell and returns its endpoint reference.
@@ -383,16 +400,20 @@ func (c *Client) receive(ctx context.Context, epr *EndpointReference, commandID 
 }
 
 // Reject a conflicting target before exposing any output or exit status.
-// Some providers omit CommandId, so only compare explicit IDs.
 func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
-	if id := resp.CommandState.CommandID; id != "" && id != commandID {
-		return nil, errors.New("receive: command state belongs to another command")
+	result, err := resp.commandResult(commandID)
+	if err != nil {
+		return nil, err
 	}
-	result := &ReceiveResult{CommandState: resp.CommandState.State}
 	var decodeErrors []error
 	for _, stream := range resp.Streams {
-		if stream.CommandID != "" && stream.CommandID != commandID {
-			return nil, errors.New("receive: stream belongs to another command")
+		// An omitted CommandId targets the shell (MS-WSMV 2.2.4.40).
+		// An empty poll can lack a target and carries no output to route.
+		if stream.CommandID == "" && len(bytes.Trim(stream.Content, " \t\r\n")) == 0 {
+			continue
+		}
+		if stream.CommandID != commandID {
+			return nil, errors.New("receive: stream does not match the requested target")
 		}
 		var dst *[]byte
 		switch stream.Name {
@@ -413,13 +434,45 @@ func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
 		*dst = decoded
 	}
 
-	// A provisional exit code does not complete a running command (MS-WSMV 3.1.4.14).
-	state := resp.CommandState.State
-	if resp.CommandState.ExitCode != nil && (state == NsShell+"/CommandState/Done" || state == "Done" || state == "") {
-		result.ExitCode = *resp.CommandState.ExitCode
-		result.Done = true
-	}
 	return result, errors.Join(decodeErrors...)
+}
+
+// State determines completion. ExitCode is optional and can be provisional
+// while the command is running (MS-WSMV 2.2.4.9 and 3.1.4.14).
+func (resp *receiveResponse) commandResult(commandID string) (*ReceiveResult, error) {
+	if len(resp.States) == 0 {
+		return &ReceiveResult{}, nil
+	}
+	if len(resp.States) != 1 {
+		return nil, errors.New("receive: multiple command states")
+	}
+	state := resp.States[0]
+	if state.CommandID != commandID {
+		return nil, errors.New("receive: command state does not match the requested target")
+	}
+	if state.State == "" {
+		return nil, errors.New("receive: missing command state value")
+	}
+
+	result := &ReceiveResult{CommandState: state.State}
+	result.Done = result.Completed()
+	switch len(state.ExitCodes) {
+	case 0:
+		if result.Done {
+			result.ExitCode, result.ExitCodeMissing = -1, true
+		}
+	case 1:
+		code, err := strconv.Atoi(strings.TrimSpace(state.ExitCodes[0]))
+		if err != nil {
+			return nil, errors.New("receive: invalid exit code")
+		}
+		if result.Done {
+			result.ExitCode = code
+		}
+	default:
+		return nil, errors.New("receive: multiple exit codes")
+	}
+	return result, nil
 }
 
 // XML Schema base64Binary also allows spaces and tabs. Go already accepts
@@ -494,26 +547,22 @@ func (c *Client) receiveEnvelope(ctx context.Context, req *request, expected xml
 	if len(respBody) > limit {
 		return fmt.Errorf("%w: SOAP envelope exceeds %d bytes", transport.ErrResponseTooLarge, limit)
 	}
-	return checkSOAPResponse(respBody, postErr, expected, out)
+	return req.checkSOAPResponse(respBody, postErr, expected, out)
 }
 
-func checkSOAPResponse(data []byte, postErr error, expected xml.Name, out any) error {
+func (req *request) checkSOAPResponse(data []byte, postErr error, expected xml.Name, out any) error {
 	if postErr != nil {
-		if len(data) > 0 {
-			if fault, err := ParseFault(data); err == nil && fault != nil {
-				return fault
-			}
-		}
-		return postErr
+		// Only a SOAP fault can give a more specific error than the HTTP status.
+		out = nil
 	}
-	fault, err := decodeSOAPResponse(data, expected, out)
-	if err != nil {
-		return err
-	}
+	fault, err := decodeSOAPResponse(data, req.Header, expected, out)
 	if fault != nil {
 		return fault
 	}
-	return nil
+	if postErr != nil {
+		return postErr
+	}
+	return err
 }
 
 // CloseIdleConnections closes idle connections in the underlying transport.
@@ -546,10 +595,10 @@ type receiveResponse struct {
 		CommandID string `xml:"CommandId,attr"`
 		Content   []byte `xml:",chardata"`
 	} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Stream"`
-	CommandState struct {
-		CommandID string `xml:"CommandId,attr"`
-		State     string `xml:"State,attr"`
-		ExitCode  *int   `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell ExitCode"`
+	States []struct {
+		CommandID string   `xml:"CommandId,attr"`
+		State     string   `xml:"State,attr"`
+		ExitCodes []string `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell ExitCode"`
 	} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandState"`
 }
 
@@ -590,25 +639,21 @@ func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
 	return err
 }
 
-// Reconnect reconnects to a disconnected shell.
+// Reconnect resumes a shell on the default PowerShell endpoint.
 func (c *Client) Reconnect(ctx context.Context, shellID string) error {
+	return c.ReconnectWithResourceURI(ctx, shellID, ResourceURIPowerShell)
+}
+
+// ReconnectWithResourceURI resumes a shell using its original resource URI.
+// The caller must still hold the shell's protocol state (MS-WSMV 3.1.4.16).
+func (c *Client) ReconnectWithResourceURI(ctx context.Context, shellID, resourceURI string) error {
+	if shellID == "" || resourceURI == "" {
+		return errors.New("invalid reconnect target")
+	}
 	env := c.newRequest(ActionReconnect)
-	env.WithResourceURI(ResourceURIPowerShell).WithShellNamespace().WithSelector("ShellId", shellID)
-
-	body := struct {
-		XMLName xml.Name `xml:"rsp:Reconnect"`
-		Rsp     string   `xml:"xmlns:rsp,attr"`
-	}{
-		Rsp: NsShell,
-	}
-	bodyBytes, err := xml.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("marshal reconnect body: %w", err)
-	}
-	env.WithBody(bodyBytes)
-
-	err = c.sendEnvelope(ctx, env)
-	if err != nil {
+	env.WithResourceURI(resourceURI).WithShellNamespace().WithSelector("ShellId", shellID)
+	env.WithBody([]byte(`<rsp:Reconnect/>`))
+	if err := c.sendEnvelope(ctx, env); err != nil {
 		return fmt.Errorf("reconnect: %w", err)
 	}
 

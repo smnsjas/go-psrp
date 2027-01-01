@@ -93,7 +93,7 @@ func IsFault(err error) bool {
 // ParseFault parses a SOAP response and returns a Fault if present.
 // Returns nil if the response does not contain a fault.
 func ParseFault(data []byte) (*Fault, error) {
-	return decodeSOAPResponse(data, xml.Name{}, nil)
+	return decodeSOAPResponse(data, nil, xml.Name{}, nil)
 }
 
 // CheckFault parses a response and returns an error if it contains a fault.

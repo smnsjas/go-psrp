@@ -122,17 +122,14 @@ func (p *Process) receive(ctx context.Context, emit func(stdout, stderr []byte) 
 		return false, err
 	}
 
-	p.recordOutput(result, emit == nil)
+	done, statusErr := p.recordOutput(result, emit == nil)
 	if emit != nil {
 		if emitErr := emit(result.Stdout, result.Stderr); emitErr != nil {
 			err = errors.Join(err, emitErr)
 		}
 	}
-	if !result.Done {
-		if result.CommandState != wsman.NsShell+"/CommandState/Done" && result.CommandState != "Done" {
-			return false, err
-		}
-		err = errors.Join(err, errors.New("winrs: completed command response has no exit status"))
+	if !done {
+		return false, err
 	}
 
 	// MS-WSMV 3.1.4.14 requires a final signal even when the callback
@@ -142,19 +139,25 @@ func (p *Process) receive(ctx context.Context, emit func(stdout, stderr []byte) 
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 	}
-	return true, errors.Join(err, p.Signal(ctx, wsman.SignalTerminate))
+	return true, errors.Join(err, statusErr, p.Signal(ctx, wsman.SignalTerminate))
 }
 
-func (p *Process) recordOutput(result *wsman.ReceiveResult, capture bool) {
+func (p *Process) recordOutput(result *wsman.ReceiveResult, capture bool) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if capture {
 		p.stdout = append(p.stdout, result.Stdout...)
 		p.stderr = append(p.stderr, result.Stderr...)
 	}
-	if result.Done {
-		p.exitCode, p.exitKnown = result.ExitCode, true
+	if !result.Completed() {
+		return false, nil
 	}
+	p.exitCode, p.exitKnown = result.ExitStatus()
+	if !p.exitKnown {
+		// Windows can omit ExitCode on an error (MS-WSMV Appendix B, note 7).
+		return true, fmt.Errorf("%w: completed command response has no exit status", ErrCommandFailed)
+	}
+	return true, nil
 }
 
 func (p *Process) finish(err error) error {
@@ -227,6 +230,7 @@ func (p *Process) ExitCode() int {
 }
 
 // ExitStatus reports the exit code and whether the server supplied it.
+// Check the boolean to distinguish a reported -1 from an unknown status.
 func (p *Process) ExitStatus() (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -236,12 +240,7 @@ func (p *Process) ExitStatus() (int, bool) {
 // SetResult records a receive result supplied by an external consumer.
 // The consumer is responsible for sending the final termination signal.
 func (p *Process) SetResult(result *wsman.ReceiveResult) {
-	p.recordOutput(result, true)
-	if result.Done {
-		p.mu.Lock()
-		if !p.done {
-			p.done = true
-		}
-		p.mu.Unlock()
+	if done, err := p.recordOutput(result, true); done {
+		_ = p.finish(err) // Wait returns the stored error.
 	}
 }

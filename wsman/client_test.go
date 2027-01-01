@@ -334,7 +334,7 @@ func TestReceiveNoContent(t *testing.T) {
 	}
 }
 
-func TestReceiveRejectsWrongCommand(t *testing.T) {
+func TestReceiveRejectsInvalidCommand(t *testing.T) {
 	const wrongStream = `<Stream Name="stdout" CommandId="other">YQ==</Stream>`
 	const target = "expected"
 	for _, tc := range []struct {
@@ -343,6 +343,14 @@ func TestReceiveRejectsWrongCommand(t *testing.T) {
 		{"stream", target, wrongStream},
 		{"state", target, `<CommandState CommandId="other" State="Done"><ExitCode>0</ExitCode></CommandState>`},
 		{"pool", "", wrongStream},
+		{"pool state", "", `<CommandState CommandId="other" State="Running"/>`},
+		{"unscoped stream", target, `<Stream Name="stdout">YQ==</Stream><CommandState CommandId="expected" State="Running"/>`},
+		{"unscoped state", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><CommandState State="Done"/>`},
+		{"empty wrong stream", target, `<Stream Name="stdout" CommandId="other"/>`},
+		{"no state", target, `<CommandState CommandId="expected"><ExitCode>0</ExitCode></CommandState>`},
+		{"duplicate state", target, `<CommandState CommandId="other" State="Done"/><CommandState CommandId="expected" State="Done"/>`},
+		{"empty exit", target, `<CommandState CommandId="expected" State="Done"><ExitCode/></CommandState>`},
+		{"duplicate exit", target, `<CommandState CommandId="expected" State="Done"><ExitCode>1</ExitCode><ExitCode>0</ExitCode></CommandState>`},
 		{"mixed", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><Stream Name="stderr" CommandId="other">Yg==</Stream>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -367,7 +375,7 @@ func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
     <Stream Name="stdout" CommandId="command-id">YWJj!</Stream>
     <Stream Name="stdout" CommandId="command-id">Yg==</Stream>
     <Stream Name="stderr" CommandId="command-id">ZGlhZ25vc3RpYw==</Stream>
-    <CommandState State="Done"><ExitCode>3</ExitCode></CommandState>
+    <CommandState CommandId="command-id" State="Done"><ExitCode>3</ExitCode></CommandState>
   </ReceiveResponse></Body></Envelope>`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -445,16 +453,35 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 	}
 }
 
-func TestReceiveRunningWithExitCode(t *testing.T) {
-	var resp receiveResponse
-	if err := xml.Unmarshal([]byte(`<ReceiveResponse xmlns="`+NsShell+`">
-		<CommandState CommandId="cmd" State="`+NsShell+`/CommandState/Running"><ExitCode>0</ExitCode></CommandState>
-	</ReceiveResponse>`), &resp); err != nil {
-		t.Fatal(err)
-	}
-	result, err := resp.result("cmd")
-	if err != nil || result.Done {
-		t.Fatalf("premature command completion: %+v, %v", result, err)
+func TestReceiveCommandState(t *testing.T) {
+	for _, tc := range []struct {
+		name, body  string
+		done, known bool
+		code        int
+	}{
+		{"idle", "", false, false, 0},
+		{"empty stream", `<Stream Name="stdout"/>`, false, false, 0},
+		{"unscoped idle stream", `<Stream Name="stdout">  &#xA;</Stream>`, false, false, 0},
+		{"empty final stream", `<Stream Name="stdout" CommandId="cmd"/><CommandState CommandId="cmd" State="Done"><ExitCode>0</ExitCode></CommandState>`, true, true, 0},
+		{"running", `<CommandState CommandId="cmd" State="` + NsShell + `/CommandState/Running"><ExitCode>0</ExitCode></CommandState>`, false, false, 0},
+		{"pending", `<CommandState CommandId="cmd" State="Pending"><ExitCode>9</ExitCode></CommandState>`, false, false, 0},
+		{"no exit", `<CommandState CommandId="cmd" State="` + NsShell + `/CommandState/Done"/>`, true, false, -1},
+		{"zero exit", `<CommandState CommandId="cmd" State="Done"><ExitCode>0</ExitCode></CommandState>`, true, true, 0},
+		{"negative exit", `<CommandState CommandId="cmd" State="Done"><ExitCode>-1</ExitCode></CommandState>`, true, true, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp receiveResponse
+			if err := xml.Unmarshal([]byte(`<ReceiveResponse xmlns="`+NsShell+`">`+tc.body+`</ReceiveResponse>`), &resp); err != nil {
+				t.Fatal(err)
+			}
+			result, err := resp.result("cmd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code, known := result.ExitStatus(); result.Done != tc.done || known != tc.known || code != tc.code {
+				t.Fatalf("command state = %+v, known=%t", result, known)
+			}
+		})
 	}
 }
 

@@ -76,7 +76,9 @@ func (c *Client) newRequest(action string) *request {
 
 	locale := c.options.Locale
 	switch action {
-	case ActionCreate, ActionCommand, ActionSend, ActionReceive, ActionSignal, ActionConnect:
+	// Keep the shell's locale and data locale stable for its entire lifetime.
+	case ActionCreate, ActionCommand, ActionSend, ActionReceive, ActionSignal,
+		ActionConnect, ActionDisconnect, ActionReconnect, ActionDelete:
 		locale = cmp.Or(locale, "en-US")
 	}
 	if locale != "" {

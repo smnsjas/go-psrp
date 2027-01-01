@@ -65,13 +65,17 @@ func wireConnectReply(t *testing.T, poolID uuid.UUID) string {
 	return fmt.Sprintf(`<ConnectResponse xmlns="%s"><connectResponseXml xmlns="http://schemas.microsoft.com/powershell">%s</connectResponseXml></ConnectResponse>`, wsman.NsShell, wireHandshake(t, poolID))
 }
 
-func wireReceiveReply(data []byte) string {
-	return fmt.Sprintf(`<ReceiveResponse xmlns="%s"><Stream Name="stdout">%s</Stream></ReceiveResponse>`, wsman.NsShell, base64.StdEncoding.EncodeToString(data))
+func wireReceiveReply(commandID string, data []byte) string {
+	var target string
+	if commandID != "" {
+		target = ` CommandId="` + commandID + `"`
+	}
+	return fmt.Sprintf(`<ReceiveResponse xmlns="%s"><Stream Name="stdout"%s>%s</Stream></ReceiveResponse>`, wsman.NsShell, target, base64.StdEncoding.EncodeToString(data))
 }
 
 func wirePoolReceiveReply(t *testing.T, poolID uuid.UUID) string {
 	t.Helper()
-	return wireReceiveReply(psrpRecord(t, poolID, uuid.Nil, messages.MessageTypeApplicationPrivate, "<S>opaque</S>"))
+	return wireReceiveReply("", psrpRecord(t, poolID, uuid.Nil, messages.MessageTypeApplicationPrivate, "<S>opaque</S>"))
 }
 
 func wireCommandReply(serverCommandID string) string {
@@ -213,7 +217,7 @@ func (f *asyncWSManFixture) receive(ctx context.Context, body string) (string, e
 	}
 	output := psrpRecord(f.t, f.poolID, f.pipelineID, messages.MessageTypePipelineOutput, "<S>"+asyncRecoveredOutput+"</S>")
 	end := psrpRecord(f.t, f.poolID, f.pipelineID, messages.MessageTypePipelineState, "<I32>4</I32>")
-	return wireReceiveReply(append(output, end...)), nil
+	return wireReceiveReply(asyncServerCommand, append(output, end...)), nil
 }
 
 func (f *asyncWSManFixture) client() *Client {
@@ -272,7 +276,7 @@ func (f *asyncWSManFixture) recoverPipeline(c *Client, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.prompt = wireReceiveReply(psrpRecord(t, f.poolID, f.pipelineID, messages.MessageTypePipelineHostCall, string(call)))
+	f.prompt = wireReceiveReply(asyncServerCommand, psrpRecord(t, f.poolID, f.pipelineID, messages.MessageTypePipelineHostCall, string(call)))
 	f.replied = make(chan struct{}, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

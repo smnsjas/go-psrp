@@ -230,14 +230,36 @@ func TestWSManBackend_Disconnect(t *testing.T) {
 	}
 }
 
-func TestWSManBackend_Reconnect(t *testing.T) {
-	mock := &mockWSManClientForPool{}
-	transport := NewWSManTransport(mock, nil, "")
-	backend := NewWSManBackend(mock, transport)
+type reconnectClient struct {
+	PoolClient
+	shellID, resourceURI string
+}
 
-	err := backend.Reconnect(context.Background(), "shell-id")
-	if err != nil {
-		t.Fatalf("Reconnect failed: %v", err)
+func (c *reconnectClient) ReconnectWithResourceURI(_ context.Context, shellID, uri string) error {
+	c.shellID, c.resourceURI = shellID, uri
+	return nil
+}
+
+func TestWSManBackend_Reconnect(t *testing.T) {
+	const custom = "http://schemas.microsoft.com/powershell/CustomEndpoint"
+	legacy := &mockWSManClientForPool{}
+	backend := NewWSManBackend(legacy, nil)
+	if err := backend.Reconnect(t.Context(), mockShellID); err != nil {
+		t.Fatal(err)
+	}
+	backend.SetResourceURI(custom)
+	if err := backend.Reconnect(t.Context(), mockShellID); err == nil {
+		t.Error("custom endpoint silently fell back to the default endpoint")
+	}
+
+	client := &reconnectClient{PoolClient: legacy}
+	backend = NewWSManBackend(client, nil)
+	backend.SetResourceURI(custom)
+	if err := backend.Reconnect(t.Context(), mockShellID); err != nil {
+		t.Fatal(err)
+	}
+	if client.shellID != mockShellID || client.resourceURI != custom {
+		t.Fatalf("reconnected to %q on %q", client.shellID, client.resourceURI)
 	}
 }
 
