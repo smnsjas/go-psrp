@@ -174,7 +174,7 @@ func (c *Client) prepareRecoveryPipeline(ctx context.Context, pool *runspace.Poo
 		return nil, errors.New("recovery shell or command mismatch")
 	}
 	if wb, ok := backend.(*powershell.WSManBackend); ok {
-		if err := c.attachJob(ctx, wb, job); err != nil {
+		if err := c.attachJob(ctx, wb, job, id); err != nil {
 			return nil, err
 		}
 	}
@@ -195,16 +195,24 @@ func (c *Client) prepareRecoveryPipeline(ctx context.Context, pool *runspace.Poo
 
 // A restored command needs one Connect. A same-client command and a failed
 // first poll already have the right transport and just need a fresh context.
-func (c *Client) attachJob(ctx context.Context, wb *powershell.WSManBackend, job *asyncJob) error {
+func (c *Client) attachJob(ctx context.Context, wb *powershell.WSManBackend, job *asyncJob, id uuid.UUID) error {
 	t, ok := job.reader.(*powershell.WSManTransport)
 	if !ok {
+		pool, ok := wb.Transport().(*powershell.WSManTransport)
+		if !ok || pool == nil {
+			return errors.New("missing WSMan pool transport")
+		}
 		epr := wb.EPR()
 		if err := c.wsman.ConnectCommand(ctx, wb.ShellID(), epr.ResourceURI, job.commandID); err != nil {
 			return fmt.Errorf("attach saved command: %w", err)
 		}
+		// Host replies travel through the pool's pr stream, including after
+		// reattachment. Keep the route across an interrupted first poll.
+		pool.RegisterPipeline(id, job.commandID)
 		t = powershell.NewWSManTransport(c.wsman, epr, job.commandID)
 		job.reader = t
 		job.cleanup = func() {
+			pool.UnregisterPipeline(id)
 			cleanupCtx, stop := cleanupContext(ctx)
 			defer stop()
 			_ = c.wsman.Signal(cleanupCtx, epr, job.commandID, wsman.SignalTerminate)

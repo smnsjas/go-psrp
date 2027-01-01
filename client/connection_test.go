@@ -20,6 +20,7 @@ import (
 	"github.com/smnsjas/go-psrp/powershell"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrpcore/fragments"
+	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
@@ -79,6 +80,8 @@ func wireCommandReply(serverCommandID string) string {
 type asyncWSManFixture struct {
 	t                                        *testing.T
 	restore                                  bool
+	prompt                                   string
+	replied                                  chan struct{}
 	poolID, pipelineID                       uuid.UUID
 	shell                                    string
 	commandObjects, inputObjects             []uint64
@@ -98,9 +101,10 @@ func (f *asyncWSManFixture) handle(ctx context.Context, body string) (string, er
 	case strings.Contains(body, wsman.ActionCommand):
 		return f.command(body), nil
 	case strings.Contains(body, wsman.ActionSend):
-		return f.send(body), nil
+		f.send(body)
+		return wsmanSendReply, nil
 	case strings.Contains(body, wsman.ActionReceive):
-		return f.receive(body)
+		return f.receive(ctx, body)
 	case strings.Contains(body, wsman.ActionSignal):
 		f.signals.Add(1)
 		if !strings.Contains(body, asyncServerCommand) {
@@ -161,9 +165,17 @@ func (f *asyncWSManFixture) command(body string) string {
 	return wireCommandReply(asyncServerCommand)
 }
 
-func (f *asyncWSManFixture) send(body string) string {
+func (f *asyncWSManFixture) send(body string) {
 	if !strings.Contains(body, asyncServerCommand) {
 		f.t.Error("Send used wrong command ID")
+	}
+	if strings.Contains(body, `Name="pr"`) {
+		select {
+		case f.replied <- struct{}{}:
+		default:
+			f.t.Error("unexpected host reply")
+		}
+		return
 	}
 	for _, match := range wsmanTestStreams.FindAllStringSubmatch(body, -1) {
 		fragment := decodeWireFragment(f.t, match[1])
@@ -177,18 +189,26 @@ func (f *asyncWSManFixture) send(body string) string {
 		}
 		fragment.Release()
 	}
-	return wsmanSendReply
 }
 
-func (f *asyncWSManFixture) receive(body string) (string, error) {
+func (f *asyncWSManFixture) receive(ctx context.Context, body string) (string, error) {
 	if !strings.Contains(body, wsmanCommandIDAttribute) {
 		return wirePoolReceiveReply(f.t, f.poolID), nil
 	}
-	if f.receives.Add(1) == 1 && f.restore {
-		return "", errors.New("first receive interrupted")
-	}
 	if !strings.Contains(body, asyncServerCommand) {
 		f.t.Error("Receive used wrong server command ID")
+	}
+	poll := f.receives.Add(1)
+	if f.restore && poll == 1 {
+		return "", errors.New("first receive interrupted")
+	}
+	if poll == 1 || (f.restore && poll == 2) {
+		return f.prompt, nil
+	}
+	select {
+	case <-f.replied:
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 	output := psrpRecord(f.t, f.poolID, f.pipelineID, messages.MessageTypePipelineOutput, "<S>"+asyncRecoveredOutput+"</S>")
 	end := psrpRecord(f.t, f.poolID, f.pipelineID, messages.MessageTypePipelineState, "<I32>4</I32>")
@@ -237,7 +257,7 @@ func (f *asyncWSManFixture) recoverPipeline(c *Client, id string) {
 	if _, err := c.RecoverPipelineOutput(expired, f.shell, id); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled recovery: %v", err)
 	}
-	wantReceives := int32(1)
+	wantReceives := int32(2)
 	if f.restore {
 		wantReceives++
 		if _, err := c.RecoverPipelineOutput(t.Context(), f.shell, id); !errors.Is(err, ErrOutcomeUnknown) {
@@ -247,7 +267,15 @@ func (f *asyncWSManFixture) recoverPipeline(c *Client, id string) {
 			t.Fatal("interrupted poll terminated or forgot the job")
 		}
 	}
-	result, err := c.RecoverPipelineOutput(t.Context(), f.shell, strings.ToUpper(id))
+	call, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDReadLine})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.prompt = wireReceiveReply(psrpRecord(t, f.poolID, f.pipelineID, messages.MessageTypePipelineHostCall, string(call)))
+	f.replied = make(chan struct{}, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := c.RecoverPipelineOutput(ctx, f.shell, strings.ToUpper(id))
 	if err != nil || len(result.Output) != 1 || result.Output[0] != asyncRecoveredOutput {
 		t.Fatalf("result=%v err=%v", result, err)
 	}
@@ -280,6 +308,9 @@ func TestAsyncWSManIdentityAndWireLimits(t *testing.T) {
 				wantAttachments = 1
 			}
 			fixture.recoverPipeline(c, id)
+			if err := c.psrpPool.SendMessage(t.Context(), messages.NewPipelineHostResponse(fixture.poolID, fixture.pipelineID, nil)); err == nil {
+				t.Error("completed pipeline still accepts host replies")
+			}
 			if (restore && fixture.connects.Load() != 2) || fixture.attachments.Load() != wantAttachments {
 				t.Fatalf("connects=%d, attachments=%d", fixture.connects.Load(), fixture.attachments.Load())
 			}

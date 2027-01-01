@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strings"
 	"testing"
 	"time"
 
@@ -93,25 +92,9 @@ func TestIntegration_SemaphoreConcurrency(t *testing.T) {
 
 func assertPoolAtCapacity(t *testing.T, c *Client) {
 	t.Helper()
-	doneCh := make(chan error, 1)
-	go func() {
-		// The caller deadline expires before the semaphore acquire timeout.
-		ctxShort, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-
-		_, err := c.ExecuteStream(ctxShort, "echo fail")
-		doneCh <- err
-	}()
-
-	select {
-	case err := <-doneCh:
-		if err == nil {
-			t.Error("Expected error for 3rd stream, got success")
-		} else if err != context.DeadlineExceeded && err != ErrAcquireTimeout && !strings.Contains(err.Error(), "pool busy") {
-			// "pool busy" wraps the error
-			t.Logf("Got expected error: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("ExecuteStream timed out waiting for semaphore result")
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := c.ExecuteStream(ctx, "echo fail"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting for a busy pool returned %v, want caller deadline", err)
 	}
 }
