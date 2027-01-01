@@ -299,6 +299,8 @@ func TestProcessCompletion(t *testing.T) {
 		receiveErr, signalErr error
 	}{
 		{name: "success", result: wsman.ReceiveResult{Done: true}},
+		{name: "negative exit", result: wsman.ReceiveResult{Done: true, ExitCode: -1}},
+		{name: "omitted status", result: wsman.ReceiveResult{Done: true, ExitCode: -1, ExitCodeMissing: true}},
 		{name: "missing exit", result: wsman.ReceiveResult{CommandState: wsman.NsShell + "/CommandState/Done"}},
 		{name: "failed signal", result: wsman.ReceiveResult{Done: true, ExitCode: 7}, signalErr: io.ErrClosedPipe},
 		{name: "partial final output", result: wsman.ReceiveResult{Done: true, ExitCode: 1}, receiveErr: io.ErrUnexpectedEOF, signalErr: io.ErrClosedPipe},
@@ -340,7 +342,8 @@ func TestProcessCompletion(t *testing.T) {
 
 func checkCompletion(t *testing.T, p *Process, err error, result wsman.ReceiveResult, receiveErr, signalErr error) {
 	t.Helper()
-	wantErr := !result.Done || receiveErr != nil || signalErr != nil
+	wantKnown := result.Done && !result.ExitCodeMissing
+	wantErr := !wantKnown || receiveErr != nil || signalErr != nil
 	if (err != nil) != wantErr || p == nil {
 		t.Fatalf("Run returned %v, want error=%t", err, wantErr)
 	}
@@ -349,8 +352,19 @@ func checkCompletion(t *testing.T, p *Process, err error, result wsman.ReceiveRe
 			t.Errorf("Run error %v lost %v", err, want)
 		}
 	}
-	if code, known := p.ExitStatus(); known != result.Done || code != result.ExitCode || string(p.Stdout()) != "final" {
+	if code, known := p.ExitStatus(); known != wantKnown || code != result.ExitCode || string(p.Stdout()) != "final" {
 		t.Errorf("exit=(%d,%t), stdout=%q", code, known, p.Stdout())
+	}
+}
+
+func TestSetResultWithoutExitCode(t *testing.T) {
+	p := Process{receiveSlot: make(chan struct{}, 1)}
+	p.SetResult(&wsman.ReceiveResult{CommandState: "Done", Stdout: []byte("last")})
+	if !p.Done() || p.ExitCode() != -1 || string(p.Stdout()) != "last" {
+		t.Fatal("missing final output or incorrectly reported exit status")
+	}
+	if err := p.Wait(t.Context()); !errors.Is(err, ErrCommandFailed) {
+		t.Fatalf("missing status: %v", err)
 	}
 }
 

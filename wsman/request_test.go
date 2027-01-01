@@ -2,6 +2,7 @@ package wsman
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -34,9 +35,9 @@ func TestRequestHeaderDefaults(t *testing.T) {
 		{ActionSubscribe, standard, ""},
 		{ActionUnsubscribe, standard, ""},
 		{ActionEnumerate, standard, ""},
-		{ActionDelete, standard, ""},
-		{ActionDisconnect, standard, ""},
-		{ActionReconnect, standard, ""},
+		{ActionDelete, standard, shellLocale},
+		{ActionDisconnect, standard, shellLocale},
+		{ActionReconnect, standard, shellLocale},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			h := c.newRequest(tc.action).Header
@@ -124,6 +125,85 @@ func TestInvalidRequestOptions(t *testing.T) {
 		if _, err := NewClientWithOptions("", nil, opts); err == nil {
 			t.Errorf("accepted invalid settings %+v", opts)
 		}
+	}
+}
+
+func TestReconnectResourceURI(t *testing.T) {
+	const custom = "http://schemas.microsoft.com/powershell/Custom.Endpoint"
+	tr := transport.NewHTTPTransport()
+	client := NewClient("https://example.test/wsman", tr)
+	selector := dummyEPR().Selectors[0]
+	wantResource := ResourceURIPowerShell
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		defer func() { _ = req.Body.Close() }()
+		var wire struct {
+			Action    string    `xml:"Header>Action"`
+			Resource  string    `xml:"Header>ResourceURI"`
+			Selector  Selector  `xml:"Header>SelectorSet>Selector"`
+			Reconnect *struct{} `xml:"Body>Reconnect"`
+		}
+		if err := xml.NewDecoder(req.Body).Decode(&wire); err != nil {
+			return nil, err
+		}
+		if wire.Action != ActionReconnect || wire.Resource != wantResource || wire.Reconnect == nil || wire.Selector != selector {
+			t.Fatalf("unexpected reconnect request: %+v", wire)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}}
+	if err := client.Reconnect(t.Context(), selector.Value); err != nil {
+		t.Fatal(err)
+	}
+	wantResource = custom
+	if err := client.ReconnectWithResourceURI(t.Context(), selector.Value, custom); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ReconnectWithResourceURI(t.Context(), selector.Value, ""); err == nil {
+		t.Fatal("accepted missing resource URI")
+	}
+}
+
+func TestSOAPResponseCorrelation(t *testing.T) {
+	const (
+		reply       = `<a:RelatesTo> uuid:abcdef01-2345-6789-abcd-ef0123456789 </a:RelatesTo>`
+		other       = `<a:RelatesTo>uuid:11111111-1111-1111-1111-111111111111</a:RelatesTo>`
+		action      = `<a:Action>` + ActionDeleteResponse + `</a:Action>`
+		faultAction = `<a:Action>` + NsAddressing + `/fault</a:Action>`
+	)
+	for _, test := range []struct {
+		name, header         string
+		status               int
+		wantError, wantFault bool
+	}{
+		{"omitted", "", 200, false, false},
+		{"matching", action + reply, 200, false, false},
+		{"unrelated", reply + `<a:RelatesTo RelationshipType="x:Trace">other</a:RelatesTo>`, 200, false, false},
+		{"different request", action + other, 200, true, false},
+		{"conflicting replies", other + reply, 200, true, false},
+		{"different operation", `<a:Action>` + ActionSendResponse + `</a:Action>`, 200, true, false},
+		{"duplicate action", action + action, 200, true, false},
+		{"matching fault", faultAction + reply, 500, true, true},
+		{"unrelated fault", faultAction + other, 500, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := ""
+			if test.status == http.StatusInternalServerError {
+				body = `<Fault><Code><Value>Sender</Value></Code></Fault>`
+			}
+			data := `<Envelope xmlns="` + NsSoap + `" xmlns:a="` + NsAddressing + `" xmlns:x="urn:trace">
+				<Header>` + test.header + `</Header><Body>` + body + `</Body></Envelope>`
+			tr := transport.NewHTTPTransport()
+			tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+				_ = req.Body.Close()
+				return &http.Response{StatusCode: test.status, Body: io.NopCloser(strings.NewReader(data))}, nil
+			}}
+			c := NewClient("https://example.test/wsman", tr)
+			request := c.shellRequest(ActionDelete, dummyEPR())
+			request.WithMessageID("uuid:ABCDEF01-2345-6789-ABCD-EF0123456789")
+			err := c.sendEnvelope(t.Context(), request)
+			if (err != nil) != test.wantError || IsFault(err) != test.wantFault {
+				t.Fatalf("sendEnvelope returned %v, want error %t and fault %t", err, test.wantError, test.wantFault)
+			}
+		})
 	}
 }
 

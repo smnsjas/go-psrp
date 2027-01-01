@@ -56,13 +56,48 @@ func responseDecoder(data []byte) (*xml.Decoder, error) {
 	return d, nil
 }
 
-func decodeSOAPResponse(data []byte, expected xml.Name, out any) (*Fault, error) {
+type responseHeader struct {
+	Actions   []string `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing Action"`
+	RelatesTo []struct {
+		Relationship string `xml:"RelationshipType,attr"`
+		ID           string `xml:",chardata"`
+	} `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing RelatesTo"`
+}
+
+// Some endpoints omit addressing headers. Check explicit replies, including
+// faults, before interpreting a response as the result of this request.
+func (h *responseHeader) validate(req *Header, fault bool) error {
+	for _, rel := range h.RelatesTo {
+		// WS-Addressing 2004/08 defaults RelationshipType to wsa:Reply.
+		kind := strings.TrimSpace(rel.Relationship)
+		if kind != "" && kind != "Reply" && !strings.HasSuffix(kind, ":Reply") {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(rel.ID), req.MessageID) {
+			return errors.New("WS-Addressing RelatesTo does not match the request message ID")
+		}
+	}
+	if len(h.Actions) > 1 {
+		return errors.New("duplicate WS-Addressing Action")
+	}
+	// Faults have their own action URIs.
+	if !fault && len(h.Actions) == 1 {
+		action, ok := strings.CutSuffix(strings.TrimSpace(h.Actions[0]), "Response")
+		if !ok || action != req.Action.Value {
+			return errors.New("WS-Addressing Action does not match the request")
+		}
+	}
+	return nil
+}
+
+func decodeSOAPResponse(data []byte, req *Header, expected xml.Name, out any) (*Fault, error) {
 	if len(bytes.TrimSpace(data)) == 0 && out == nil {
 		return nil, nil
 	}
 	env := struct {
-		XMLName xml.Name      `xml:"http://www.w3.org/2003/05/soap-envelope Envelope"`
-		Body    *responseBody `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
+		XMLName xml.Name       `xml:"http://www.w3.org/2003/05/soap-envelope Envelope"`
+		Header  responseHeader `xml:"http://www.w3.org/2003/05/soap-envelope Header"`
+		Body    *responseBody  `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
 	}{Body: &responseBody{expected: expected, out: out}}
 	d, err := responseDecoder(data)
 	if err != nil {
@@ -71,13 +106,31 @@ func decodeSOAPResponse(data []byte, expected xml.Name, out any) (*Fault, error)
 	if err := d.Decode(&env); err != nil {
 		return nil, fmt.Errorf("decode SOAP response: %w", err)
 	}
+	if err := checkEnvelopeEnd(d); err != nil {
+		return nil, err
+	}
+	if req != nil {
+		if err := env.Header.validate(req, env.Body.fault != nil); err != nil {
+			return nil, err
+		}
+	}
+	if !env.Body.decoded {
+		return nil, errors.New("missing SOAP response body")
+	}
+	if out != nil && !env.Body.matched && env.Body.fault == nil {
+		return nil, fmt.Errorf("missing SOAP %s response", expected.Local)
+	}
+	return env.Body.fault, nil
+}
+
+func checkEnvelopeEnd(d *xml.Decoder) error {
 	for {
 		token, err := d.Token()
 		if err == io.EOF {
-			break
+			return nil
 		}
 		if err != nil {
-			return nil, fmt.Errorf("decode SOAP response: %w", err)
+			return fmt.Errorf("decode SOAP response: %w", err)
 		}
 		switch value := token.(type) {
 		case xml.Comment, xml.ProcInst:
@@ -87,15 +140,8 @@ func decodeSOAPResponse(data []byte, expected xml.Name, out any) (*Fault, error)
 				continue
 			}
 		}
-		return nil, errors.New("trailing data in SOAP response")
+		return errors.New("trailing data in SOAP response")
 	}
-	if !env.Body.decoded {
-		return nil, errors.New("missing SOAP response body")
-	}
-	if out != nil && !env.Body.matched && env.Body.fault == nil {
-		return nil, fmt.Errorf("missing SOAP %s response", expected.Local)
-	}
-	return env.Body.fault, nil
 }
 
 type responseBody struct {

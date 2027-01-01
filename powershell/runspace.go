@@ -240,11 +240,23 @@ func (b *WSManBackend) Disconnect(ctx context.Context) error {
 	return nil
 }
 
-// Reconnect reconnects the WSMan shell.
-// This is a stub for the interface, but typically Reconnect creates a new client state.
-// Here we just proxy.
+// Reconnect sends a WSMan Reconnect on the configured resource for a caller
+// that still holds the protocol state. It does not reopen a retired backend.
+// To rebuild the pool, use Reattach on a new backend.
 func (b *WSManBackend) Reconnect(ctx context.Context, shellID string) error {
-	return b.client.Reconnect(ctx, shellID)
+	b.mu.RLock()
+	uri := b.resourceURI
+	b.mu.RUnlock()
+	if uri == wsman.ResourceURIPowerShell {
+		return b.client.Reconnect(ctx, shellID)
+	}
+	client, ok := b.client.(interface {
+		ReconnectWithResourceURI(context.Context, string, string) error
+	})
+	if !ok {
+		return errors.New("WSMan client cannot reconnect to a custom resource URI")
+	}
+	return client.ReconnectWithResourceURI(ctx, shellID, uri)
 }
 
 // Reattach connects to an existing disconnected shell using WSManConnectShellEx semantics.
