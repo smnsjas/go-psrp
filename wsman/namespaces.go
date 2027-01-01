@@ -1,7 +1,3 @@
-// Package wsman provides namespace constants for WS-Management protocol.
-//
-// These constants define the XML namespaces used in SOAP envelopes for
-// WS-Management (WSMan) and Windows Remote Shell (WinRS) operations.
 package wsman
 
 // XML Namespace URIs for WS-Management protocol.

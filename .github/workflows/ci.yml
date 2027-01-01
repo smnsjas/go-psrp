@@ -91,7 +91,11 @@ jobs:
       - run: bash scripts/generate-sboms.sh
       - name: Check committed release SBOMs
         id: check_sboms
-        run: git diff --exit-code -- sbom-linux-amd64.json sbom-darwin-arm64.json sbom-windows-amd64.json
+        shell: bash
+        run: |
+          sboms=(sbom-linux-amd64.json sbom-darwin-arm64.json sbom-windows-amd64.json)
+          git ls-files --error-unmatch -- "${sboms[@]}"
+          git diff --exit-code -- "${sboms[@]}"
       - name: Save regenerated SBOMs for review
         if: failure() && steps.check_sboms.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,6 +1,5 @@
 //go:build !windows
 
-// Package powershell provides PowerShell remoting via WSMan and HVSocket transports.
 package powershell
 
 import (

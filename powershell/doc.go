@@ -1,8 +1,6 @@
-// Package powershell provides the bridge between WSMan transport and go-psrpcore.
+// Package powershell connects go-psrpcore to WSMan and to PowerShell Direct
+// (HvSocket) on Windows.
 //
-// This package implements:
-//   - RunspacePool management over WSMan
-//   - PowerShell pipeline execution
-//   - Output stream handling (stdout, stderr, progress, etc.)
-//   - io.ReadWriter adapter for WSMan Send/Receive
+// It manages runspace pools, executes pipelines and routes their streams
+// through the selected transport.
 package powershell

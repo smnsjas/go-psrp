@@ -1,4 +1,3 @@
-// Package powershell provides the bridge between WSMan transport and go-psrpcore.
 package powershell
 
 import (

@@ -1,4 +1,3 @@
-// Package client provides a high-level API for PowerShell Remoting over WSMan.
 package client
 
 import (
