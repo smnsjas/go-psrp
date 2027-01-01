@@ -3,185 +3,112 @@ package integration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrpcore/fragments"
 	"github.com/smnsjas/go-psrpcore/messages"
+	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
-// MockPSRPTransport simulates WSMan transport for testing go-psrpcore integration.
-// It captures outgoing PSRP fragments and provides mock responses.
+// MockPSRPTransport models a single pool and pipeline with one fragment per
+// message. The dispatcher reads responses while the test writes requests.
 type MockPSRPTransport struct {
-	mu sync.Mutex
-
-	// Read buffer for responses
-	readBuf bytes.Buffer
-
-	// Pool ID
-	poolID uuid.UUID
-
-	// Fragment counter for responses
+	poolID   uuid.UUID
 	objectID uint64
-
-	// Closed channel - closed when transport is shut down
-	closedCh chan struct{}
+	replies  chan []byte
+	pending  []byte
 }
 
-// NewMockPSRPTransport creates a mock transport with proper response handling.
 func NewMockPSRPTransport(poolID uuid.UUID) *MockPSRPTransport {
-	return &MockPSRPTransport{
-		poolID:   poolID,
-		objectID: 1,
-		closedCh: make(chan struct{}),
-	}
+	// The longest exchange is Running, one output, and Completed.
+	return &MockPSRPTransport{poolID: poolID, replies: make(chan []byte, 3)}
 }
 
-// Write captures PSRP fragments sent by the client.
 func (m *MockPSRPTransport) Write(p []byte) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Parse the fragment to understand what was sent
-	if len(p) >= fragments.HeaderSize {
-		frag, err := fragments.Decode(p)
-		if err == nil {
-			// Decode the PSRP message inside
-			if len(frag.Data) >= messages.HeaderSize {
-				msg, err := messages.Decode(frag.Data)
-				if err == nil {
-					// Generate appropriate response based on message type
-					m.generateResponse(msg)
-				}
-			}
+	frag, err := fragments.Decode(p)
+	if err != nil {
+		return 0, err
+	}
+	req, err := messages.Decode(frag.Data)
+	if err != nil {
+		return 0, err
+	}
+	if !frag.Start || !frag.End || req.Destination != messages.DestinationServer || req.RunspaceID != m.poolID {
+		return 0, errors.New("unexpected request for mock pool")
+	}
+	var replies []*messages.Message
+	switch req.Type {
+	case messages.MessageTypeSessionCapability:
+		data := []byte(`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS>` +
+			`<Version N="protocolversion">2.3</Version>` +
+			`<Version N="PSVersion">5.1</Version>` +
+			`<Version N="SerializationVersion">1.1.0.1</Version>` +
+			`</MS></Obj></Objs>`)
+		capability := messages.NewSessionCapability(m.poolID, data)
+		capability.Destination = messages.DestinationClient
+		replies = []*messages.Message{capability}
+	case messages.MessageTypeInitRunspacePool:
+		replies = []*messages.Message{messages.NewRunspacePoolStateMessage(m.poolID, messages.RunspacePoolStateOpened, nil)}
+	case messages.MessageTypeCreatePipeline:
+		replies = []*messages.Message{
+			messages.NewPipelineState(m.poolID, req.PipelineID, messages.PipelineStateRunning, nil),
+			messages.NewPipelineOutput(m.poolID, req.PipelineID, []byte("<S>Hello</S>")),
+			messages.NewPipelineState(m.poolID, req.PipelineID, messages.PipelineStateCompleted, nil),
+		}
+	default:
+		return 0, fmt.Errorf("unexpected message type %v", req.Type)
+	}
+	for _, reply := range replies {
+		if err := m.queueMessage(reply); err != nil {
+			return 0, err
 		}
 	}
-
 	return len(p), nil
 }
 
-// Read returns mock PSRP responses.
-// Blocks if no data available until transport is closed.
-func (m *MockPSRPTransport) Read(p []byte) (int, error) {
-	for {
-		m.mu.Lock()
-		if m.readBuf.Len() > 0 {
-			n, err := m.readBuf.Read(p)
-			m.mu.Unlock()
-			return n, err
-		}
-		m.mu.Unlock()
-
-		// Wait for data or close
-		select {
-		case <-m.closedCh:
-			return 0, io.EOF
-		case <-time.After(10 * time.Millisecond):
-			// Poll again
-		}
-	}
-}
-
-// Close shuts down the mock transport.
-func (m *MockPSRPTransport) Close() {
-	select {
-	case <-m.closedCh:
-		// Already closed
-	default:
-		close(m.closedCh)
-	}
-}
-
-// generateResponse creates appropriate PSRP responses based on the request.
-func (m *MockPSRPTransport) generateResponse(msg *messages.Message) {
-	switch msg.Type {
-	case messages.MessageTypeSessionCapability:
-		m.queueSessionCapabilityResponse()
-	case messages.MessageTypeInitRunspacePool:
-		m.queueRunspacePoolStateResponse()
-	case messages.MessageTypeCreatePipeline:
-		// Queue PIPELINE_STATE (Running) then (Completed) responses
-		m.queuePipelineStateResponse(msg.PipelineID, messages.PipelineStateRunning)
-		m.queuePipelineOutputResponse(msg.PipelineID, "Hello from mock!")
-		m.queuePipelineStateResponse(msg.PipelineID, messages.PipelineStateCompleted)
-	}
-}
-
-// queuePipelineStateResponse adds a PIPELINE_STATE response.
-func (m *MockPSRPTransport) queuePipelineStateResponse(pipelineID uuid.UUID, state messages.PipelineState) {
-	m.queueMessage(messages.NewPipelineState(m.poolID, pipelineID, state, nil))
-}
-
-// queuePipelineOutputResponse adds a PIPELINE_OUTPUT response with mock data.
-func (m *MockPSRPTransport) queuePipelineOutputResponse(pipelineID uuid.UUID, output string) {
-	// Output as serialized string
-	outputData := []byte(fmt.Sprintf(
-		`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><S>%s</S></Objs>`,
-		output))
-
-	msg := &messages.Message{
-		Destination: messages.DestinationClient,
-		Type:        messages.MessageTypePipelineOutput,
-		RunspaceID:  m.poolID,
-		PipelineID:  pipelineID,
-		Data:        outputData,
-	}
-
-	m.queueMessage(msg)
-}
-
-// queueSessionCapabilityResponse adds a SESSION_CAPABILITY response.
-func (m *MockPSRPTransport) queueSessionCapabilityResponse() {
-	// Server capability response CLIXML
-	capData := []byte(`<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj RefId="0"><MS>` +
-		`<Version N="protocolversion">2.3</Version>` +
-		`<Version N="PSVersion">5.1</Version>` +
-		`<Version N="SerializationVersion">1.1.0.1</Version>` +
-		`</MS></Obj></Objs>`)
-
-	msg := &messages.Message{
-		Destination: messages.DestinationClient,
-		Type:        messages.MessageTypeSessionCapability,
-		RunspaceID:  m.poolID,
-		PipelineID:  uuid.Nil,
-		Data:        capData,
-	}
-
-	m.queueMessage(msg)
-}
-
-// queueRunspacePoolStateResponse adds a RUNSPACEPOOL_STATE (Opened) response.
-func (m *MockPSRPTransport) queueRunspacePoolStateResponse() {
-	m.queueMessage(messages.NewRunspacePoolStateMessage(m.poolID, messages.RunspacePoolStateOpened, nil))
-}
-
-// queueMessage encodes and queues a PSRP message as fragments.
-func (m *MockPSRPTransport) queueMessage(msg *messages.Message) {
-	msgBytes, err := msg.Encode()
+func (m *MockPSRPTransport) queueMessage(msg *messages.Message) error {
+	data, err := msg.Encode()
 	if err != nil {
-		return
-	}
-
-	// Create a single fragment (message is small enough)
-	frag := &fragments.Fragment{
-		ObjectID:   m.objectID,
-		FragmentID: 0,
-		Start:      true,
-		End:        true,
-		Data:       msgBytes,
+		return err
 	}
 	m.objectID++
-
-	fragBytes, err := frag.Encode()
+	frag := fragments.Fragment{ObjectID: m.objectID, Start: true, End: true, Data: data}
+	wire, err := frag.Encode()
 	if err != nil {
-		return // Should not happen with small test data
+		return err
 	}
-	m.readBuf.Write(fragBytes)
+	select {
+	case m.replies <- wire:
+		return nil
+	default:
+		return errors.New("unexpected extra response")
+	}
+}
+
+func (m *MockPSRPTransport) Read(p []byte) (int, error) {
+	return m.ReadContext(context.Background(), p)
+}
+
+func (m *MockPSRPTransport) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(m.pending) == 0 {
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case m.pending = <-m.replies:
+		}
+	}
+	n := copy(p, m.pending)
+	m.pending = m.pending[n:]
+	return n, nil
 }
 
 var _ io.ReadWriter = (*MockPSRPTransport)(nil)
@@ -208,15 +135,20 @@ func TestPSRPCore_PoolOpen(t *testing.T) {
 
 	pool := runspace.New(transport, poolID)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
 	// Open should complete successfully with proper mock responses
 	err := pool.Open(ctx)
 	if err != nil {
-		t.Errorf("Open failed: %v", err)
+		t.Fatalf("Open failed: %v", err)
 	}
 
+	defer func() {
+		if err := pool.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	if pool.State() != runspace.StateOpened {
 		t.Errorf("State = %v, want StateOpened", pool.State())
 	}
@@ -229,7 +161,8 @@ func TestPSRPCore_PoolOpenClose(t *testing.T) {
 
 	pool := runspace.New(transport, poolID)
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	err := pool.Open(ctx)
 	if err != nil {
@@ -240,12 +173,6 @@ func TestPSRPCore_PoolOpenClose(t *testing.T) {
 	if err != nil {
 		t.Errorf("Close failed: %v", err)
 	}
-
-	// Close the mock transport to allow dispatch loop to exit cleanly
-	transport.Close()
-
-	// Give cleanup a moment to complete
-	time.Sleep(50 * time.Millisecond)
 
 	if pool.State() != runspace.StateClosed {
 		t.Errorf("State = %v, want StateClosed", pool.State())
@@ -291,7 +218,9 @@ func TestMockPSRPTransport_GeneratesResponses(t *testing.T) {
 
 	// Read the response
 	buf := make([]byte, 4096)
-	n, err := transport.Read(buf)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	n, err := transport.ReadContext(ctx, buf)
 	if err != nil {
 		t.Fatalf("Read failed: %v", err)
 	}
@@ -329,7 +258,8 @@ func TestPSRPCore_PipelineExecution(t *testing.T) {
 
 	pool := runspace.New(transport, poolID)
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	err := pool.Open(ctx)
 	if err != nil {
@@ -351,5 +281,25 @@ func TestPSRPCore_PipelineExecution(t *testing.T) {
 		t.Fatal("pipeline is nil")
 	}
 
-	t.Logf("Pipeline created with ID: %v", pl.ID())
+	if err := pl.Invoke(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-pl.Done():
+	}
+	if err := pl.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if pl.State() != pipeline.StateCompleted {
+		t.Fatalf("pipeline state = %v", pl.State())
+	}
+	msg, ok := <-pl.Output()
+	if !ok || msg == nil || msg.PipelineID != pl.ID() || !bytes.Equal(msg.Data, []byte("<S>Hello</S>")) {
+		t.Fatalf("unexpected output: %v", msg)
+	}
+	if _, ok := <-pl.Output(); ok {
+		t.Fatal("unexpected extra output")
+	}
 }

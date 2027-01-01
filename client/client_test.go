@@ -155,38 +155,6 @@ func TestDefaultConfig_MaxConcurrent(t *testing.T) {
 	}
 }
 
-// TestSemaphoreAcquireRelease tests semaphore behavior using channels directly.
-func TestSemaphoreAcquireRelease(t *testing.T) {
-	// Simulate semaphore with capacity 2
-	sem := make(chan struct{}, 2)
-
-	// Acquire 2 slots
-	sem <- struct{}{}
-	sem <- struct{}{}
-
-	// Try to acquire a third slot with timeout (should fail)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-
-	select {
-	case sem <- struct{}{}:
-		t.Fatal("should not be able to acquire 3rd slot when capacity is 2")
-	case <-ctx.Done():
-		// Expected - semaphore is full
-	}
-
-	// Release one slot
-	<-sem
-
-	// Now we should be able to acquire
-	select {
-	case sem <- struct{}{}:
-		// Success
-	case <-time.After(50 * time.Millisecond):
-		t.Fatal("should be able to acquire after release")
-	}
-}
-
 // TestSaveLoadState verifies session state persistence.
 func TestSaveLoadState(t *testing.T) {
 	const vmID = "7670090e-58ff-46a0-926c-28aa8b3d4a37"
