@@ -1,10 +1,17 @@
 // Package client provides a high-level convenience API for PowerShell remoting.
 //
-// This is the recommended entry point for most users. It handles:
-//   - Connection management (WSMan and HvSocket transports)
-//   - RunspacePool lifecycle
-//   - Automatic reconnection and retry
-//   - Simple command execution
+// The client manages the connection and runspace pool over WSMan or
+// PowerShell Direct (HvSocket).
+//
+// # Failure handling
+//
+// [DefaultConfig] leaves all three failure policies disabled.
+// [ReconnectPolicy] restores connectivity without replaying commands.
+// [RetryPolicy] allows [Client.Execute] to resubmit a script after a
+// transient failure, even if the server may already have run it. Enable
+// retries only for idempotent scripts. [CircuitBreakerPolicy] can block
+// [Client.Connect] and individual [Client.Execute] attempts after repeated
+// failures.
 //
 // # Quick Start
 //

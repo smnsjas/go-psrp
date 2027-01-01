@@ -278,6 +278,11 @@ for {
 
 ### Resilience & Reconnection
 
+The [Go client](client/doc.go) leaves automatic reconnection, command retries
+and circuit breaking disabled by default. The `psrp-client` CLI enables its
+circuit breaker at five failures. Use `-breaker-threshold 0` to disable it.
+Only enable command retries for scripts that are safe to run more than once.
+
 #### Manual Reconnection (WSMan only)
 
 Disconnect from a session and reconnect later:
@@ -318,9 +323,9 @@ cfg := client.DefaultConfig()
 // Enable auto-reconnect
 cfg.Reconnect.Enabled = true
 
-// Optional: Tune retry behavior
+// Optional reconnect settings
 cfg.Reconnect.MaxAttempts = 5                 // Attempts per failed session (0 = unlimited)
-cfg.Reconnect.InitialDelay = 1 * time.Second  // Delay before first retry
+cfg.Reconnect.InitialDelay = 1 * time.Second  // Delay after the first failed attempt
 cfg.Reconnect.MaxDelay = 30 * time.Second     // Max delay cap (exponential backoff)
 cfg.Reconnect.Jitter = 0.2                    // Randomness factor (0.0-1.0)
 ```

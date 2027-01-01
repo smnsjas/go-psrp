@@ -12,9 +12,12 @@ corresponding BOM with CycloneDX `cyclonedx-gomod` v1.12.0 using the same Go
 build constraints. The generator omits the timestamp and the script normalizes
 the Git-derived application version. The script omits the hashes of the
 generator executable because they vary by build host. It keeps the generator
-name and version and all dependency versions and hashes.
+name and version and all dependency versions and hashes. The hashes identify
+Go module content. They do not verify the compiled executable.
+
 The script compares each binary's embedded dependency list with its BOM. CI
-fails if they differ or generated output drifts from the checked-in files.
+also checks that Git tracks all three inventories and that regeneration
+leaves them unchanged.
 
 ## Dependency updates
 
