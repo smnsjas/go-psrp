@@ -17,8 +17,8 @@ type RequestOptions struct {
 	// Locale is the language requested for messages. DataLocale controls
 	// data formatting and defaults to Locale. Shell requests default to en-US.
 	Locale, DataLocale string
-	// OperationTimeout replaces the 60-second server budget for operations
-	// such as Create, Command, Send and Connect.
+	// OperationTimeout replaces the 60-second server budget except for Receive
+	// and Pull, which have their own limits.
 	OperationTimeout time.Duration
 	// ReceiveTimeout controls a single Receive poll (default one second).
 	// An empty poll does not end the command.
@@ -50,12 +50,25 @@ func NewClientWithOptions(endpoint string, tr *transport.HTTPTransport, opts Req
 	return c, nil
 }
 
-// newRequest keeps message, session, and locale headers consistent across
-// single and batched requests. Keep optional headers absent by default on
-// operations that previously omitted them.
-func (c *Client) newRequest(action string) *Envelope {
+// Keep the wire value and the operation timer together without parsing XML durations.
+type request struct {
+	*Envelope
+	timeout time.Duration
+}
+
+func (r *request) setTimeout(d time.Duration) {
+	r.timeout = d
+	if d == time.Minute {
+		r.WithOperationTimeout("PT60S")
+	} else {
+		r.WithOperationTimeout(xmlDuration(d))
+	}
+}
+
+func (c *Client) newRequest(action string) *request {
 	env := NewEnvelope().
 		WithAction(action).
+		WithMaxEnvelopeSize(500 * 1024).
 		WithTo(c.endpoint).
 		WithMessageID("uuid:" + strings.ToUpper(uuid.New().String())).
 		WithReplyTo(AddressAnonymous).
@@ -73,18 +86,26 @@ func (c *Client) newRequest(action string) *Envelope {
 		env.WithDataLocale(dataLocale)
 	}
 
+	req := &request{Envelope: env}
 	switch action {
 	case ActionReceive:
-		env.WithOperationTimeout(xmlDuration(cmp.Or(c.options.ReceiveTimeout, time.Second)))
+		req.setTimeout(cmp.Or(c.options.ReceiveTimeout, time.Second))
 	case ActionPull:
-		// Event pulls have their own MaxTime and server-side timeout.
-		env.WithOperationTimeout("PT20S")
-	case ActionCreate, ActionCommand, ActionSend, ActionConnect, ActionSubscribe, ActionUnsubscribe, ActionEnumerate:
-		timeout := "PT60S"
-		if c.options.OperationTimeout > 0 {
-			timeout = xmlDuration(c.options.OperationTimeout)
-		}
-		env.WithOperationTimeout(timeout)
+		req.setTimeout(20 * time.Second)
+	default:
+		req.setTimeout(cmp.Or(c.options.OperationTimeout, time.Minute))
 	}
-	return env
+	return req
+}
+
+func (c *Client) shellRequest(action string, epr *EndpointReference) *request {
+	req := c.newRequest(action)
+	req.WithResourceURI(epr.ResourceURI)
+	if action != ActionDelete {
+		req.WithShellNamespace()
+	}
+	for _, s := range epr.Selectors {
+		req.WithSelector(s.Name, s.Value)
+	}
+	return req
 }

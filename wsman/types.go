@@ -55,8 +55,8 @@ type Pull struct {
 	XMLName            xml.Name `xml:"wsen:Pull"`
 	Wsen               string   `xml:"xmlns:wsen,attr"`
 	EnumerationContext string   `xml:"wsen:EnumerationContext"`
-	MaxElements        int      `xml:"wsen:MaxElements,omitempty"`
 	MaxTime            string   `xml:"wsen:MaxTime,omitempty"` // ISO 8601 Duration
+	MaxElements        int      `xml:"wsen:MaxElements,omitempty"`
 }
 
 // PullResponse represents the response to a Pull request.

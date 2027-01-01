@@ -1,8 +1,16 @@
 package wsman
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
 const pullTimeout = "PT20S"
@@ -21,17 +29,20 @@ func TestRequestHeaderDefaults(t *testing.T) {
 		{ActionSend, standard, shellLocale},
 		{ActionConnect, standard, shellLocale},
 		{ActionReceive, "PT1S", shellLocale},
-		{ActionSignal, "", shellLocale},
+		{ActionSignal, standard, shellLocale},
 		{ActionPull, pullTimeout, ""},
 		{ActionSubscribe, standard, ""},
 		{ActionUnsubscribe, standard, ""},
 		{ActionEnumerate, standard, ""},
-		{ActionDelete, "", ""},
-		{ActionDisconnect, "", ""},
-		{ActionReconnect, "", ""},
+		{ActionDelete, standard, ""},
+		{ActionDisconnect, standard, ""},
+		{ActionReconnect, standard, ""},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			h := c.newRequest(tc.action).Header
+			if h.MaxEnvelopeSize == nil || h.MaxEnvelopeSize.Value != 512000 || h.MaxEnvelopeSize.MustUnderstand != "true" {
+				t.Fatalf("MaxEnvelopeSize = %+v", h.MaxEnvelopeSize)
+			}
 			if h.Action.Value != tc.action || h.OperationTimeout != tc.timeout {
 				t.Fatalf("action %s, operation timeout %s", h.Action.Value, h.OperationTimeout)
 			}
@@ -56,6 +67,8 @@ func TestRequestOverrides(t *testing.T) {
 	for action, want := range map[string]string{
 		ActionConnect: operationTimeout, ActionReceive: "PT1.5S", ActionSend: operationTimeout,
 		ActionPull: pullTimeout, ActionEnumerate: operationTimeout,
+		ActionDelete: operationTimeout, ActionSignal: operationTimeout,
+		ActionDisconnect: operationTimeout, ActionReconnect: operationTimeout,
 	} {
 		h := c.newRequest(action).Header
 		if h.Locale == nil || h.DataLocale == nil || h.Locale.Lang != opts.Locale || h.DataLocale.Lang != opts.Locale {
@@ -67,6 +80,42 @@ func TestRequestOverrides(t *testing.T) {
 	}
 }
 
+func TestOperationDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := transport.NewHTTPTransport()
+		tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}}
+		c := NewClient("https://example.test/wsman", tr)
+		check := func(want time.Duration, call func() error) {
+			t.Helper()
+			start := time.Now()
+			err := call()
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != want {
+				t.Errorf("stalled request ended after %v, want %v: %v", time.Since(start), want, err)
+			}
+		}
+		ctx := t.Context()
+		epr := dummyEPR()
+		check(65*time.Second, func() error { return c.Delete(ctx, epr) })
+		check(6*time.Second, func() error {
+			_, err := c.Receive(ctx, epr, "cmd")
+			return err
+		})
+		check(8*time.Second, func() error {
+			_, err := c.PullWithOptions(ctx, NsShell, "cursor", PullOptions{OperationTimeout: 3 * time.Second})
+			return err
+		})
+		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		check(300*time.Millisecond, func() error { return c.Delete(short, epr) })
+		tr.Client().Timeout = 2 * time.Second
+		check(2*time.Second, func() error { return c.Delete(ctx, epr) })
+	})
+}
+
 func TestInvalidRequestOptions(t *testing.T) {
 	for _, opts := range []RequestOptions{
 		{Locale: "en_US"}, {DataLocale: "en\nUS"}, {Locale: " "},
@@ -75,5 +124,23 @@ func TestInvalidRequestOptions(t *testing.T) {
 		if _, err := NewClientWithOptions("", nil, opts); err == nil {
 			t.Errorf("accepted invalid settings %+v", opts)
 		}
+	}
+}
+
+func TestSOAPResponseSize(t *testing.T) {
+	const envelope = `<Envelope xmlns="` + NsSoap + `"><Body/></Envelope>`
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	reply := envelope + strings.Repeat(" ", 512000-len(envelope))
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}}
+	if err := c.Delete(t.Context(), dummyEPR()); err != nil {
+		t.Fatal(err)
+	}
+	reply += " "
+	if err := c.Delete(t.Context(), dummyEPR()); !errors.Is(err, transport.ErrResponseTooLarge) {
+		t.Fatalf("oversized reply: %v", err)
 	}
 }

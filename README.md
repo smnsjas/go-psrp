@@ -473,9 +473,11 @@ cfg.IdleTimeout = "PT1H"
 
 ### Choosing timeouts and delivery behavior
 
-Set these fields before calling `client.New`. The command context still
-controls the overall operation. A longer WSMan server timeout cannot extend
-the HTTP request deadline in `Config.Timeout`.
+Set these fields before calling `client.New`. Each WSMan request has a deadline
+of its server operation timeout plus five seconds for network delay. The
+earliest of this deadline, the caller's context and `Config.Timeout` wins.
+A normal one-second Receive timeout fault allows another poll. A stalled
+request reaches its deadline after six seconds by default and returns an error.
 
 | Config field | CLI option | Default and scope |
 | --- | --- | --- |
@@ -514,9 +516,10 @@ server. The request limits are independent of the local event queue.
 | `PullOptions.OperationTimeout` | `-event-operation-timeout` | 20 seconds for the server to process a Pull |
 | `PullTimeout` | `-event-pull-timeout` | 45 seconds for the client to wait per Pull |
 
-Zero selects the default for each field. Leave time for the response between
-the server and client deadlines. Earlier HTTP, context and subscription
-deadlines still apply. The general WSMan operation timeout does not affect Pull.
+Zero selects the default for each field. By default, the 20-second Pull
+operation plus five seconds for network delay expires before the 45-second
+client cap. Earlier HTTP, context and subscription deadlines still apply.
+The general WSMan operation timeout does not affect Pull.
 
 `client.SubscribeOptions` also accepts `EventBuffer`
 (`-event-buffer`, 100 XML batches), `ErrorBuffer` (`-event-error-buffer`,

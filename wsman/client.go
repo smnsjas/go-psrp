@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -116,10 +117,8 @@ func (c *Client) CreateWinRSShell(ctx context.Context, options map[string]string
 }
 
 func (c *Client) create(ctx context.Context, resourceURI string, options map[string]string, creationXML, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
-	env := c.newRequest(ActionCreate).
-		WithResourceURI(resourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithShellNamespace()
+	env := c.newRequest(ActionCreate)
+	env.WithResourceURI(resourceURI).WithShellNamespace()
 
 	idleTimeout := "PT30M"
 	for _, name := range slices.Sorted(maps.Keys(options)) {
@@ -176,7 +175,8 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 	}
 
 	var resp createResponse
-	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Local: "ResourceCreated"}, &resp); err != nil {
+	env.WithBody(body)
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "ResourceCreated"}, &resp); err != nil {
 		return nil, fmt.Errorf("create shell: %w", err)
 	}
 	epr := &EndpointReference{
@@ -199,15 +199,7 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 // For PSRP: commandID is a GUID, arguments is empty (PSRP doesn't use them).
 // For WinRS: commandID is the executable, arguments are the command-line args.
 func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID, arguments string) (string, error) {
-	env := c.newRequest(ActionCommand).
-		WithResourceURI(epr.ResourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithShellNamespace()
-
-	// Add all selectors
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
+	env := c.shellRequest(ActionCommand, epr)
 
 	payload := struct {
 		XMLName   xml.Name `xml:"rsp:CommandLine"`
@@ -225,7 +217,8 @@ func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID,
 	}
 
 	var resp commandResponse
-	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Space: NsShell, Local: "CommandResponse"}, &resp); err != nil {
+	env.WithBody(body)
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "CommandResponse"}, &resp); err != nil {
 		return "", fmt.Errorf("create command: %w", err)
 	}
 	if !ValidCommandID(resp.CommandID) {
@@ -311,14 +304,7 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	default:
 	}
 
-	env := c.newRequest(ActionSend).
-		WithResourceURI(epr.ResourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithShellNamespace()
-
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
+	env := c.shellRequest(ActionSend, epr)
 
 	// All fragments in a batch target the same command and stream. Build
 	// the opening tag once and append each whole fragment directly to the XML.
@@ -336,7 +322,8 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 		body = append(body, "</rsp:Stream>"...)
 	}
 	body = append(body, "\n</rsp:Send>"...)
-	if _, err := c.sendEnvelope(ctx, env.WithBody(body)); err != nil {
+	env.WithBody(body)
+	if err := c.sendEnvelope(ctx, env); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	return nil
@@ -344,15 +331,8 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 
 // Receive retrieves output from a command's output streams.
 func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
-	env := c.newRequest(ActionReceive).
-		WithResourceURI(epr.ResourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True").
-		WithShellNamespace()
-
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
+	env := c.shellRequest(ActionReceive, epr)
+	env.WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
 
 	streamNames := shellStreamStdout
 	if epr.ResourceURI == ResourceURIWinRS {
@@ -373,7 +353,8 @@ func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID 
 	}
 
 	var resp receiveResponse
-	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Local: "ReceiveResponse"}, &resp); err != nil {
+	env.WithBody(body)
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "ReceiveResponse"}, &resp); err != nil {
 		var fault *Fault
 		if errors.As(err, &fault) && fault.IsTimeout() {
 			return &ReceiveResult{}, nil
@@ -396,22 +377,28 @@ func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
 		if stream.CommandID != "" && stream.CommandID != commandID {
 			return nil, errors.New("receive: stream belongs to another command")
 		}
-		decoded, err := base64.StdEncoding.DecodeString(stream.Content)
+		var dst *[]byte
+		switch stream.Name {
+		case shellStreamStdout:
+			dst = &result.Stdout
+		case shellStreamStderr:
+			dst = &result.Stderr
+		default:
+			continue
+		}
+		decoded, err := base64.StdEncoding.AppendDecode(*dst, stream.Content)
 		if err != nil {
 			decodeErrors = append(decodeErrors, &StreamDecodeError{
 				Stream: stream.Name, CommandID: commandID, Err: err,
 			})
 			continue
 		}
-		switch stream.Name {
-		case shellStreamStdout:
-			result.Stdout = append(result.Stdout, decoded...)
-		case shellStreamStderr:
-			result.Stderr = append(result.Stderr, decoded...)
-		}
+		*dst = decoded
 	}
 
-	if resp.CommandState.ExitCode != nil {
+	// A provisional exit code does not complete a running command (MS-WSMV 3.1.4.14).
+	state := resp.CommandState.State
+	if resp.CommandState.ExitCode != nil && (state == NsShell+"/CommandState/Done" || state == "Done" || state == "") {
 		result.ExitCode = *resp.CommandState.ExitCode
 		result.Done = true
 	}
@@ -420,19 +407,13 @@ func (resp *receiveResponse) result(commandID string) (*ReceiveResult, error) {
 
 // Signal sends a signal to a command.
 func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, code string) error {
-	env := c.newRequest(ActionSignal).
-		WithResourceURI(epr.ResourceURI).
-		WithShellNamespace()
-
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
+	env := c.shellRequest(ActionSignal, epr)
 
 	env.WithBody([]byte(`<rsp:Signal xmlns:rsp="` + NsShell + `" CommandId="` + xmlText(commandID) + `">
   <rsp:Code>` + xmlText(code) + `</rsp:Code>
 </rsp:Signal>`))
 
-	_, err := c.sendEnvelope(ctx, env)
+	err := c.sendEnvelope(ctx, env)
 	if err != nil {
 		return fmt.Errorf("signal: %w", err)
 	}
@@ -442,14 +423,9 @@ func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, 
 
 // Delete deletes a shell.
 func (c *Client) Delete(ctx context.Context, epr *EndpointReference) error {
-	env := c.newRequest(ActionDelete).
-		WithResourceURI(epr.ResourceURI)
+	env := c.shellRequest(ActionDelete, epr)
 
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
-
-	_, err := c.sendEnvelope(ctx, env)
+	err := c.sendEnvelope(ctx, env)
 	if err != nil {
 		return fmt.Errorf("delete shell: %w", err)
 	}
@@ -457,29 +433,31 @@ func (c *Client) Delete(ctx context.Context, epr *EndpointReference) error {
 	return nil
 }
 
-// sendEnvelope marshals and sends a SOAP envelope, returning the response body.
-func (c *Client) sendEnvelope(ctx context.Context, env *Envelope) ([]byte, error) {
-	return c.exchangeEnvelope(ctx, env, xml.Name{}, nil)
+func (c *Client) sendEnvelope(ctx context.Context, req *request) error {
+	return c.receiveEnvelope(ctx, req, xml.Name{}, nil)
 }
 
-func (c *Client) receiveEnvelope(ctx context.Context, env *Envelope, expected xml.Name, out any) error {
-	_, err := c.exchangeEnvelope(ctx, env, expected, out)
-	return err
-}
-
-func (c *Client) exchangeEnvelope(ctx context.Context, env *Envelope, expected xml.Name, out any) ([]byte, error) {
-	body, err := env.Marshal()
+func (c *Client) receiveEnvelope(ctx context.Context, req *request, expected xml.Name, out any) error {
+	body, err := req.Marshal()
 	if err != nil {
-		return nil, fmt.Errorf("marshal envelope: %w", err)
+		return fmt.Errorf("marshal envelope: %w", err)
 	}
-	if limit := env.Header.MaxEnvelopeSize; limit != nil && len(body) > limit.Value {
-		return nil, fmt.Errorf("SOAP envelope size %d exceeds %d bytes", len(body), limit.Value)
+	limit := req.Header.MaxEnvelopeSize.Value
+	if len(body) > limit {
+		return fmt.Errorf("SOAP envelope size %d exceeds %d bytes", len(body), limit)
 	}
+
+	// MS-WSMV 3.2.4.1 adds NetworkDelayms to each operation's server budget.
+	// An earlier caller deadline or HTTP timeout still wins.
+	const networkDelay = 5 * time.Second
+	budget := min(req.timeout, math.MaxInt64-networkDelay) + networkDelay
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	respBody, postErr := c.transport.Post(ctx, c.endpoint, body)
-	if err := checkSOAPResponse(respBody, postErr, expected, out); err != nil {
-		return nil, err
+	if len(respBody) > limit {
+		return fmt.Errorf("%w: SOAP envelope exceeds %d bytes", transport.ErrResponseTooLarge, limit)
 	}
-	return respBody, nil
+	return checkSOAPResponse(respBody, postErr, expected, out)
 }
 
 func checkSOAPResponse(data []byte, postErr error, expected xml.Name, out any) error {
@@ -529,13 +507,13 @@ type receiveResponse struct {
 	Streams []struct {
 		Name      string `xml:"Name,attr"`
 		CommandID string `xml:"CommandId,attr"`
-		Content   string `xml:",chardata"`
-	} `xml:"Stream"`
+		Content   []byte `xml:",chardata"`
+	} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Stream"`
 	CommandState struct {
 		CommandID string `xml:"CommandId,attr"`
 		State     string `xml:"State,attr"`
-		ExitCode  *int   `xml:"ExitCode"`
-	} `xml:"CommandState"`
+		ExitCode  *int   `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell ExitCode"`
+	} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandState"`
 }
 
 // StreamDecodeError reports a corrupt stream in a Receive response. Other
@@ -557,17 +535,8 @@ func (e *StreamDecodeError) Unwrap() error {
 // Disconnect disconnects the shell on the server without closing it.
 // The shell remains active and can be reconnected to later.
 func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
-	env := c.newRequest(ActionDisconnect).
-		WithResourceURI(epr.ResourceURI).
-		WithShellNamespace()
+	env := c.shellRequest(ActionDisconnect, epr)
 
-	for _, s := range epr.Selectors {
-		env.WithSelector(s.Name, s.Value)
-	}
-
-	// Payload is empty for Disconnect
-	// But we need a Body with Disconnect element
-	// <w:Disconnect />
 	body := struct {
 		XMLName xml.Name `xml:"rsp:Disconnect"`
 		Rsp     string   `xml:"xmlns:rsp,attr"`
@@ -580,24 +549,15 @@ func (c *Client) Disconnect(ctx context.Context, epr *EndpointReference) error {
 	}
 	env.WithBody(bodyBytes)
 
-	_, err = c.sendEnvelope(ctx, env)
+	err = c.sendEnvelope(ctx, env)
 	return err
 }
 
 // Reconnect reconnects to a disconnected shell.
 func (c *Client) Reconnect(ctx context.Context, shellID string) error {
-	// Reconnect is special: We only have the ShellID from the user.
-	// We must assume standard ResourceURI and just ShellID selector.
-	// NOTE: This assumes Reconnect doesn't require extra selectors the server generated during Create.
-	// If it DOES, then the user must provide ALL selectors, which is hard.
-	// For now, valid assumption is ShellID is unique enough for Reconnect.
+	env := c.newRequest(ActionReconnect)
+	env.WithResourceURI(ResourceURIPowerShell).WithShellNamespace().WithSelector("ShellId", shellID)
 
-	env := c.newRequest(ActionReconnect).
-		WithResourceURI(ResourceURIPowerShell).
-		WithShellNamespace().
-		WithSelector("ShellId", shellID)
-
-	// <w:Reconnect />
 	body := struct {
 		XMLName xml.Name `xml:"rsp:Reconnect"`
 		Rsp     string   `xml:"xmlns:rsp,attr"`
@@ -610,7 +570,7 @@ func (c *Client) Reconnect(ctx context.Context, shellID string) error {
 	}
 	env.WithBody(bodyBytes)
 
-	_, err = c.sendEnvelope(ctx, env)
+	err = c.sendEnvelope(ctx, env)
 	if err != nil {
 		return fmt.Errorf("reconnect: %w", err)
 	}
@@ -633,13 +593,12 @@ func ValidCommandID(id string) bool {
 	return id != "" && len(id) <= 2048 && utf8.ValidString(id) && strings.IndexFunc(id, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) || r == 0xfffe || r == 0xffff }) < 0
 }
 
-func (c *Client) connectEnvelope(shellID, resourceURI string) *Envelope {
-	return c.newRequest(ActionConnect).
-		WithResourceURI(resourceURI).
-		WithShellNamespace().
-		WithMaxEnvelopeSize(512000).
+func (c *Client) connectEnvelope(shellID, resourceURI string) *request {
+	env := c.newRequest(ActionConnect)
+	env.WithResourceURI(resourceURI).WithShellNamespace().
 		WithOptionMustComply("ProtocolVersion", "2.2").
 		WithSelector("ShellId", shellID)
+	return env
 }
 
 // ConnectCommand attaches to a disconnected command after the shell Connect.
@@ -655,7 +614,8 @@ func (c *Client) ConnectCommand(ctx context.Context, shellID, resourceURI, comma
 	if err != nil {
 		return err
 	}
-	env := c.connectEnvelope(shellID, resourceURI).WithBody(body)
+	env := c.connectEnvelope(shellID, resourceURI)
+	env.WithBody(body)
 	return c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: connectResponseElement}, &struct{}{})
 }
 
@@ -676,7 +636,8 @@ func (c *Client) ConnectWithResourceURI(ctx context.Context, shellID, connectXML
 	var resp struct {
 		ConnectResponseXML []string `xml:"http://schemas.microsoft.com/powershell connectResponseXml"`
 	}
-	if err := c.receiveEnvelope(ctx, env.WithBody(body), xml.Name{Space: NsShell, Local: connectResponseElement}, &resp); err != nil {
+	env.WithBody(body)
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: connectResponseElement}, &resp); err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
 	if len(resp.ConnectResponseXML) != 1 {
@@ -708,10 +669,8 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 	if expires <= 0 {
 		return nil, errors.New("subscription expiry must be positive")
 	}
-	env := c.newRequest(ActionSubscribe).
-		WithResourceURI(resourceURI).
-		WithMaxEnvelopeSize(512000).
-		WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
+	env := c.newRequest(ActionSubscribe)
+	env.WithResourceURI(resourceURI).WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
 
 	// Subscribe Body
 	body := Subscribe{
@@ -769,9 +728,8 @@ func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
 		return fmt.Errorf("missing subscription manager endpoint")
 	}
 
-	env := c.newRequest(ActionUnsubscribe).
-		WithTo(sub.Manager.Address).
-		WithMaxEnvelopeSize(512000)
+	env := c.newRequest(ActionUnsubscribe)
+	env.WithTo(sub.Manager.Address)
 	if uri := strings.TrimSpace(sub.Manager.ResourceURI); uri != "" {
 		env.WithResourceURI(uri)
 	}
@@ -797,7 +755,7 @@ func (c *Client) Unsubscribe(ctx context.Context, sub *Subscription) error {
 	}
 	env.WithBody(bodyBytes)
 
-	_, err = c.sendEnvelope(ctx, env)
+	err = c.sendEnvelope(ctx, env)
 	if err != nil {
 		return fmt.Errorf("unsubscribe: %w", err)
 	}
@@ -833,11 +791,19 @@ func (c *Client) PullWithOptions(ctx context.Context, resourceURI, enumContext s
 		return nil, err
 	}
 
-	env := c.newRequest(ActionPull).
-		WithResourceURI(resourceURI).
-		WithMaxEnvelopeSize(512000)
+	var resp PullResponse
+	if err := c.pull(ctx, resourceURI, enumContext, opts, &resp); err != nil {
+		return nil, fmt.Errorf("pull: %w", err)
+	}
+	return &resp, nil
+}
+
+// Eventing returns raw items while shell discovery decodes typed items in place.
+func (c *Client) pull(ctx context.Context, resourceURI, enumContext string, opts PullOptions, out any) error {
+	env := c.newRequest(ActionPull)
+	env.WithResourceURI(resourceURI)
 	if opts.OperationTimeout > 0 {
-		env.WithOperationTimeout(xmlDuration(opts.OperationTimeout))
+		env.setTimeout(opts.OperationTimeout)
 	}
 
 	// Pull Body
@@ -850,13 +816,8 @@ func (c *Client) PullWithOptions(ctx context.Context, resourceURI, enumContext s
 
 	bodyBytes, err := xml.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("marshal pull body: %w", err)
+		return fmt.Errorf("marshal pull body: %w", err)
 	}
 	env.WithBody(bodyBytes)
-
-	var resp PullResponse
-	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "PullResponse"}, &resp); err != nil {
-		return nil, fmt.Errorf("pull: %w", err)
-	}
-	return &resp, nil
+	return c.receiveEnvelope(ctx, env, xml.Name{Local: "PullResponse"}, out)
 }

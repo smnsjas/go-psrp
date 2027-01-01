@@ -286,7 +286,9 @@ func TestReceiveRejectsWrongCommand(t *testing.T) {
 func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
   <Body><ReceiveResponse xmlns="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
-    <Stream Name="stdout" CommandId="command-id">invalid</Stream>
+    <Stream Name="stdout" CommandId="command-id">YQ==</Stream>
+    <Stream Name="stdout" CommandId="command-id">YWJj!</Stream>
+    <Stream Name="stdout" CommandId="command-id">Yg==</Stream>
     <Stream Name="stderr" CommandId="command-id">ZGlhZ25vc3RpYw==</Stream>
     <CommandState State="Done"><ExitCode>3</ExitCode></CommandState>
   </ReceiveResponse></Body></Envelope>`
@@ -306,7 +308,7 @@ func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 	if !errors.As(err, &streamErr) || streamErr.CommandID != "command-id" || streamErr.Stream != "stdout" {
 		t.Fatalf("Receive error = %v", err)
 	}
-	if res == nil || string(res.Stderr) != "diagnostic" || !res.Done || res.ExitCode != 3 {
+	if res == nil || string(res.Stdout) != "ab" || string(res.Stderr) != "diagnostic" || !res.Done || res.ExitCode != 3 {
 		t.Fatalf("partial result = %+v", res)
 	}
 }
@@ -363,6 +365,19 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 	}
 	if _, err := client.Command(context.Background(), epr, command, args); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReceiveRunningWithExitCode(t *testing.T) {
+	var resp receiveResponse
+	if err := xml.Unmarshal([]byte(`<ReceiveResponse xmlns="`+NsShell+`">
+		<CommandState CommandId="cmd" State="`+NsShell+`/CommandState/Running"><ExitCode>0</ExitCode></CommandState>
+	</ReceiveResponse>`), &resp); err != nil {
+		t.Fatal(err)
+	}
+	result, err := resp.result("cmd")
+	if err != nil || result.Done {
+		t.Fatalf("premature command completion: %+v, %v", result, err)
 	}
 }
 

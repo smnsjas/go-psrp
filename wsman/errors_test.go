@@ -1,9 +1,11 @@
 package wsman
 
 import (
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 const (
@@ -77,6 +79,56 @@ func TestParseFault_NotAFault(t *testing.T) {
 
 	if fault != nil {
 		t.Errorf("expected nil fault for normal response, got %+v", fault)
+	}
+}
+
+func TestRejectMixedSOAPFault(t *testing.T) {
+	const fault = `<Fault><Code><Value>Receiver</Value></Code><Reason><Text>error</Text></Reason></Fault>`
+	const response = `<rsp:ReceiveResponse xmlns:rsp="` + NsShell + `"/>`
+	for _, body := range []string{fault + response, response + fault} {
+		if _, err := ParseFault([]byte(`<Envelope xmlns="` + NsSoap + `"><Body>` + body + `</Body></Envelope>`)); err == nil {
+			t.Error("accepted fault alongside a response")
+		}
+	}
+}
+
+func TestReceiveTimeoutFault(t *testing.T) {
+	const timedOut = "w:TimedOut"
+	for _, tc := range []struct {
+		fault Fault
+		want  bool
+	}{
+		{Fault{WSManCode: 2150858793}, true},
+		{Fault{WSManCode: -2144108503}, true},
+		{Fault{Subcode: timedOut}, true},
+		{Fault{WSManCode: 5, Subcode: timedOut}, false},
+	} {
+		if tc.fault.IsTimeout() != tc.want {
+			t.Errorf("unexpected timeout classification for %v", &tc.fault)
+		}
+	}
+}
+
+func TestUTF16Response(t *testing.T) {
+	const message = "Time exceeded Ω 🕐"
+	const envelope = `<?xml version="1.0" encoding="UTF-16"?>
+		<Envelope xmlns="` + NsSoap + `"><Body><Fault>
+		<Code><Value>Receiver</Value></Code><Reason><Text>` + message + `</Text></Reason>
+		</Fault></Body></Envelope>`
+	for _, order := range []binary.ByteOrder{binary.LittleEndian, binary.BigEndian} {
+		data, err := binary.Append(nil, order, utf16.Encode([]rune("\ufeff"+envelope)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fault, err := ParseFault(data)
+		if err != nil || fault == nil || fault.Reason != message {
+			t.Errorf("%v: fault = %v, err = %v", order, fault, err)
+		}
+	}
+	for _, data := range [][]byte{{0xff, 0xfe, 0}, {0xfe, 0xff, 0xd8, 0}, {0xff, 0xfe, 0, 0xdc, '<', 0}} {
+		if _, err := ParseFault(data); err == nil {
+			t.Error("invalid UTF-16 accepted")
+		}
 	}
 }
 

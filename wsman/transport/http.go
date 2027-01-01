@@ -44,8 +44,8 @@ const (
 	// ContentTypeSOAP is the content type for SOAP 1.2 messages.
 	ContentTypeSOAP = "application/soap+xml;charset=UTF-8"
 
-	// DefaultTimeout is the default HTTP request timeout.
-	DefaultTimeout = 60 * time.Second
+	// DefaultTimeout covers the default 60-second WSMan operation plus network delay.
+	DefaultTimeout = 65 * time.Second
 
 	// MaxWireResponseSize bounds the encrypted response envelope before decoding.
 	MaxWireResponseSize = 20 << 20
