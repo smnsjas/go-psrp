@@ -682,12 +682,12 @@ Direct uses a socket and reports timings without an HTTP count.
 | `-disconnect` | Disconnect after execution and leave the shell open | `false` |
 | `-reconnect` | Reconnect to an existing ShellID with `-poolid` | - |
 | `-poolid` | Original PSRP pool UUID for `-reconnect` | - |
-| `-subscribe` | Subscribe to WMI events (WQL query) | - |
+| `-subscribe` | Subscribe to WMI events over WSMan using a WQL query | - |
 | `-list-sessions` | List disconnected sessions on server | `false` |
 | `-cleanup` | Remove disconnected sessions with `-list-sessions` | `false` |
 | `-recover` | Recover a saved PSRP pipeline ID with `-restore-session` | - |
 | `-async` | Detach a PowerShell `-script` with `-save-session` | `false` |
-| `-save-session` | Save recoverable session and job IDs to a local state file | - |
+| `-save-session` | Save session and job IDs with `-async`, `-disconnect` or `-restore-session` | - |
 | `-restore-session` | Restore state on the same target with a compatible transport | - |
 | `-cbt` | Enable NTLM Channel Binding Tokens (Extended Protection) | `false` |
 | `-auto-reconnect` | Enable automatic reconnection on failures | `false` |

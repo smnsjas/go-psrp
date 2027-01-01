@@ -143,7 +143,7 @@ func (o *options) register(flags *flag.FlagSet) {
 	flags.BoolVar(&o.cleanupSessions, "cleanup", false, "Cleanup (remove) disconnected sessions (used with -list-sessions)")
 	flags.StringVar(&o.recoverCommandID, "recover", "", "Recover a PSRP pipeline UUID from -restore-session")
 	flags.BoolVar(&o.asyncExec, "async", false, "Start command and disconnect immediately (fire-and-forget)")
-	flags.StringVar(&o.saveSession, "save-session", "", "Save session state to file on disconnect/exit")
+	flags.StringVar(&o.saveSession, "save-session", "", "Save state with -async, -disconnect or -restore-session")
 	flags.StringVar(&o.restoreSession, "restore-session", "", "Restore session state from file")
 	flags.StringVar(&o.logLevel, "loglevel", "", "Log level: debug, info, warn, error (empty = no logging)")
 	flags.DurationVar(&o.keepAlive, "keepalive", 0, "Keepalive interval (e.g. 30s). 0 to disable.")
@@ -251,6 +251,14 @@ func (o *options) validateRetry() int {
 }
 
 func (o *options) validateConnection() int {
+	if o.useHvSocket && (o.useCmd || o.subscribe != "") {
+		fmt.Fprintln(os.Stderr, "-cmd and -subscribe require WSMan")
+		return 2
+	}
+	if o.vmID != "" && !o.useHvSocket {
+		fmt.Fprintln(os.Stderr, "-vmid requires -hvsocket")
+		return 2
+	}
 	if o.useNTLM && o.useKerberos {
 		fmt.Fprintln(os.Stderr, "Choose one authentication method")
 		return 2
@@ -323,6 +331,10 @@ func (o *options) validateCommands() int {
 }
 
 func (o *options) validateAsync() int {
+	if o.saveSession != "" && !o.asyncExec && !o.doDisconnect && o.restoreSession == "" {
+		fmt.Fprintln(os.Stderr, "-save-session requires -async, -disconnect or -restore-session")
+		return 2
+	}
 	if o.asyncExec && (o.script == "" || o.saveSession == "" || o.useCmd || o.recoverCommandID != "" || o.restoreSession != "" || o.testConcurrency != 0) {
 		fmt.Fprintln(os.Stderr, "-async requires a PowerShell -script and -save-session")
 		return 2
