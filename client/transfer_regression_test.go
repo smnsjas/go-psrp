@@ -121,6 +121,7 @@ func assertOnlyTransferDestination(t *testing.T, dir, name string) {
 func newTransferTestClient(t *testing.T, outputs [][]any) (*Client, *int) {
 	t.Helper()
 	calls := 0
+	poolID := uuid.New()
 	backend := &MockBackend{
 		PrepareFunc: func(_ context.Context, pl *pipeline.Pipeline, _ string) (io.Reader, func(), error) {
 			if calls >= len(outputs) {
@@ -132,9 +133,9 @@ func newTransferTestClient(t *testing.T, outputs [][]any) (*Client, *int) {
 			go func() {
 				defer func() { _ = writer.Close() }()
 				for _, value := range data {
-					sendOutput(t, pipelineFixture{writer, pl.ID()}, value)
+					sendOutput(t, pipelineFixture{writer, poolID, pl.ID()}, value)
 				}
-				sendState(t, pipelineFixture{writer, pl.ID()}, messages.PipelineStateCompleted)
+				sendState(t, pipelineFixture{writer, poolID, pl.ID()}, messages.PipelineStateCompleted)
 			}()
 			return reader, func() { _ = reader.Close() }, nil
 		},
@@ -143,7 +144,7 @@ func newTransferTestClient(t *testing.T, outputs [][]any) (*Client, *int) {
 		config:    DefaultConfig(),
 		backend:   backend,
 		connected: true,
-		psrpPool:  runspace.New(&DummyReadWriter{}, uuid.New()),
+		psrpPool:  runspace.New(&DummyReadWriter{}, poolID),
 		semaphore: newPoolSemaphore(1, 0, time.Second),
 	}
 	client.psrpPool.ResumeOpened()

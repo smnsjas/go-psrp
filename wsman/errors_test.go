@@ -1,11 +1,16 @@
 package wsman
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf16"
+
+	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
 const (
@@ -58,6 +63,51 @@ func TestParseFault(t *testing.T) {
 
 	if fault.WSManCode != 2150858843 {
 		t.Errorf("WSManCode = %d, want %d", fault.WSManCode, 2150858843)
+	}
+}
+
+func TestServiceFaultDetails(t *testing.T) {
+	const detail = "http://schemas.dmtf.org/wbem/wsman/1/wsman/faultDetail/InvalidValue"
+	const provider = "provider description"
+	const internal = "InternalError"
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	for _, tc := range []struct {
+		name, subcode string
+		request       func(context.Context) error
+	}{
+		{"shell quota", "QuotaLimit", func(ctx context.Context) error { _, err := c.Create(ctx, nil, ""); return err }},
+		{"invalid shell XML", "SchemaValidationError", func(ctx context.Context) error { _, err := c.CreateWinRSShell(ctx, nil, "", nil); return err }},
+		{"enumeration limit", internal, func(ctx context.Context) error { _, err := c.Enumerate(ctx); return err }},
+		{"disconnected shell", internal, func(ctx context.Context) error { _, err := c.Receive(ctx, dummyEPR(), ""); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `<Envelope xmlns="` + NsSoap + `" xmlns:w="` + NsWsman + `"
+				xmlns:f="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault">
+				<Body><Fault><Code><Value>Receiver</Value><Subcode><Value>w:` + tc.subcode + `</Value></Subcode></Code>
+				<Reason><Text>Operation rejected</Text></Reason>
+				<Detail><w:FaultDetail> ` + detail + ` </w:FaultDetail>
+				<f:WSManFault Code="32768" Machine="node"><f:Message>
+					<f:ProviderFault><f:WSManFault Code="2150858793"><f:Message>` + provider + `</f:Message></f:WSManFault></f:ProviderFault>
+				</f:Message></f:WSManFault></Detail></Fault></Body></Envelope>`
+			attempts := 0
+			tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+				_ = req.Body.Close()
+				attempts++
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}}
+			err := tc.request(t.Context())
+			var fault *Fault
+			if attempts != 1 || !errors.As(err, &fault) || !fault.subcodeIs(tc.subcode) || fault.IsTimeout() {
+				t.Fatalf("attempts = %d, error = %v", attempts, err)
+			}
+			if fault.WSManCode != 32768 || fault.Message != provider || fault.Detail != detail {
+				t.Errorf("fault = %+v", *fault)
+			}
+			if strings.Contains(err.Error(), detail) || strings.Contains(err.Error(), provider) {
+				t.Error("fault detail leaked into the error string")
+			}
+		})
 	}
 }
 

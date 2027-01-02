@@ -21,6 +21,7 @@ import (
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/outofproc"
 	"github.com/smnsjas/go-psrpcore/pipeline"
+	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
 func TestHvBackendSetOptions(t *testing.T) {
@@ -201,7 +202,7 @@ func TestHvPacketFramingAtEverySplit(t *testing.T) {
 	const input = data + ack + "\r\n" + data
 	const want = data + "\n" + ack + "\n" + data + "\n"
 	for i := 1; i < len(input); i++ {
-		frame := &hvPacketReadWriter{r: io.MultiReader(strings.NewReader(input[:i]), strings.NewReader(input[i:]))}
+		frame := &hvPacketReader{r: io.MultiReader(strings.NewReader(input[:i]), strings.NewReader(input[i:]))}
 		got, err := io.ReadAll(frame)
 		if err != nil || string(got) != want {
 			t.Errorf("split at byte %d after %q: got %q, %v", i, input[i-1], got, err)
@@ -216,8 +217,8 @@ func TestHvFramingByteAtATime(t *testing.T) {
 	if err := peer.SendData(outofproc.NullGUID, payload); err != nil {
 		t.Fatal(err)
 	}
-	frame := &hvPacketReadWriter{r: iotest.OneByteReader(&wire)}
-	got, err := outofproc.NewTransportFromReadWriter(frame).ReceivePacket()
+	frame := &hvPacketReader{r: iotest.OneByteReader(&wire)}
+	got, err := outofproc.NewTransport(frame, io.Discard).ReceivePacket()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestHvFramingByteAtATime(t *testing.T) {
 func TestHvFramingRemoteErrorAcrossReads(t *testing.T) {
 	const marker = "__HyperVSocketError__"
 	for i := 1; i < len(marker); i++ {
-		frame := &hvPacketReadWriter{r: io.MultiReader(strings.NewReader("<Data>"+strings.Repeat("A", 64)+marker[:i]), strings.NewReader(marker[i:]+"private diagnostic"))}
+		frame := &hvPacketReader{r: io.MultiReader(strings.NewReader("<Data>"+strings.Repeat("A", 64)+marker[:i]), strings.NewReader(marker[i:]+"private diagnostic"))}
 		got, err := io.ReadAll(frame)
 		if err == nil || errors.Is(err, io.ErrUnexpectedEOF) || strings.Contains(err.Error(), "private diagnostic") || len(got) != 0 {
 			t.Fatalf("remote error split at %d was missed or exposed", i)
@@ -238,15 +239,15 @@ func TestHvFramingRemoteErrorAcrossReads(t *testing.T) {
 }
 
 func TestHvPacketFramingBoundsIncompleteData(t *testing.T) {
-	framing := &hvPacketReadWriter{r: strings.NewReader("<Data>" + strings.Repeat("a", maxHvPacketBytes))}
+	framing := &hvPacketReader{r: strings.NewReader("<Data>" + strings.Repeat("a", maxHvPacketBytes))}
 	if _, err := framing.Read(make([]byte, 10)); err == nil {
 		t.Fatal("oversized partial frame was accepted")
 	}
-	framing = &hvPacketReadWriter{r: strings.NewReader("<Data>abc")}
+	framing = &hvPacketReader{r: strings.NewReader("<Data>abc")}
 	if _, err := io.ReadAll(framing); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("unfinished packet returned %v", err)
 	}
-	framing = &hvPacketReadWriter{r: io.MultiReader(
+	framing = &hvPacketReader{r: io.MultiReader(
 		strings.NewReader("<Da"), strings.NewReader("ta>abc</Data><CommandAck />"),
 	)}
 	data, err := io.ReadAll(framing)
@@ -281,6 +282,61 @@ func TestHvStopTargetsAbortedCommandAndWaitsForItsAcknowledgment(t *testing.T) {
 	if err := <-result; err != nil {
 		t.Fatalf("cleanup after SignalAck: %v", err)
 	}
+}
+
+func openHvTestCommand(t *testing.T, adapter *hvOutOfProcAdapter, peer *outofproc.Transport, socket net.Conn, id uuid.UUID) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- adapter.SendCommandContext(t.Context(), id) }()
+	packet, err := peer.ReceivePacket()
+	if err != nil || packet.Type != outofproc.PacketTypeCommand || packet.PSGuid != id {
+		t.Fatalf("expected command, got %v, %v", packet, err)
+	}
+	if _, err := io.WriteString(socket, `<CommandAck PSGuid="`+id.String()+`" />`); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHvProtocolStopIsNotRepeated(t *testing.T) {
+	adapter, peer, socket := newHvStopFixture(t)
+	pool := runspace.New(adapter, uuid.New())
+	pool.ResumeOpened()
+	pl := pipeline.NewWithID(pool, pool.ID(), uuid.New())
+	if err := pool.AdoptPipeline(pl); err != nil {
+		t.Fatal(err)
+	}
+	openHvTestCommand(t, adapter, peer, socket, pl.ID())
+	// Core stops the pipeline when it cannot decode the peer's terminal state.
+	msg := &messages.Message{Type: messages.MessageTypePipelineState, Data: []byte("<bad")}
+	if err := pl.HandleMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	signal, err := peer.ReceivePacket()
+	if err != nil || signal.Type != outofproc.PacketTypeSignal || signal.PSGuid != pl.ID() {
+		t.Fatalf("expected one protocol stop, got %v, %v", signal, err)
+	}
+	if err := peer.SendSignalAck(pl.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := pl.Wait(); err == nil || pl.State() != pipeline.StateFailed {
+		t.Fatalf("invalid terminal state did not fail the pipeline: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- adapter.finishPipeline(t.Context(), pl, func() bool { return true }) }()
+	packet, err := peer.ReceivePacket()
+	if err != nil || packet.Type != outofproc.PacketTypeClose || packet.PSGuid != pl.ID() {
+		t.Fatalf("expected release after stop, got %v, %v", packet, err)
+	}
+	if err := peer.SendCloseAck(pl.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	openHvTestCommand(t, adapter, peer, socket, uuid.New())
 }
 
 func TestHvStopSkipsTerminalOrInactiveCommands(t *testing.T) {
@@ -406,7 +462,7 @@ func TestHvPacketTraceExcludesPayload(t *testing.T) {
 		hvTrace = originalTrace
 		log.SetOutput(originalOutput)
 	})
-	frame := &hvPacketReadWriter{r: strings.NewReader("<Data>" + encoded + "</Data>")}
+	frame := &hvPacketReader{r: strings.NewReader("<Data>" + encoded + "</Data>")}
 	if _, err := io.ReadAll(frame); err != nil {
 		t.Fatal(err)
 	}

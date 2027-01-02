@@ -39,8 +39,7 @@ func newWinRSFixture(t *testing.T, receive func(http.ResponseWriter, *http.Reque
 		var body string
 		switch request.Action {
 		case wsman.ActionCreate:
-			body = `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">shell</Selector>` +
-				`</SelectorSet></ReferenceParameters></ResourceCreated>`
+			body = wireShellCreated("shell")
 		case wsman.ActionCommand:
 			body = `<rsp:CommandResponse><rsp:CommandId>` + winrsCommandID + `</rsp:CommandId>` +
 				`</rsp:CommandResponse>`
@@ -53,14 +52,13 @@ func newWinRSFixture(t *testing.T, receive func(http.ResponseWriter, *http.Reque
 			body = `<rsp:SignalResponse/>`
 		case wsman.ActionDelete:
 			deletes.Add(1)
-			body = `<DeleteResponse />`
+			body = wsmanDeleteReply
 		default:
 			t.Errorf("unexpected WSMan request: %s", request.Action)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:rsp="`+
-			wsman.NsShell+`"><s:Body>`+body+`</s:Body></s:Envelope>`)
+		_, _ = io.WriteString(w, wireEnvelope(body))
 	})
 	tr := transport.NewHTTPTransport()
 	tr.Client().Transport = &MockHTTPTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {

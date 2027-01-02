@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/powershell"
+	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
@@ -149,7 +150,7 @@ func (c *Client) establish(ctx context.Context, r connectionRequest) (err error)
 	if c.endSession != nil {
 		c.endSession()
 	}
-	previous := c.backend
+	previous, previousPool := c.backend, c.psrpPool
 	c.connected = false
 	c.ensureLogger()
 	logger := c.slogLogger
@@ -175,6 +176,10 @@ func (c *Client) establish(ctx context.Context, r connectionRequest) (err error)
 		}
 	}()
 	c.drainSession(ctx, previous, &r)
+	if previousPool != nil && previousPool.State() == runspace.StateDisconnected {
+		// Retire local state only. The detached remote shell survives.
+		_ = previousPool.Close(ctx)
+	}
 	security.LogConnection("attempt", OutcomeAttempt, SeverityInfo, nil)
 	if err = ctx.Err(); err != nil {
 		return err
@@ -318,11 +323,18 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	var err error
 	if wb, ok := backend.(*powershell.WSManBackend); ok {
 		err = wb.Disconnect(ctx)
-	} else {
+	}
+	if err == nil {
 		err = pool.Disconnect()
 	}
+	// A SOAP fault targets the pool (MS-PSRP 3.1.5.3.13). A local
+	// cancellation or transport error does not confirm a remote failure.
+	fault := wsman.IsFault(err)
+	if fault {
+		pool.Fail(err)
+	}
 	c.mu.Lock()
-	if err != nil {
+	if err != nil && !fault {
 		c.connected = !c.closed
 		c.mu.Unlock()
 		c.lifecycle.Unlock()
@@ -335,11 +347,16 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	c.reconnectMgr = nil
 	c.mu.Unlock()
 	c.stopKeepaliveAndWait()
+	if fault {
+		cleanup, cancel := cleanupContext(ctx)
+		err = errors.Join(err, backend.Close(cleanup))
+		cancel()
+	}
 	c.lifecycle.Unlock()
 	if rm != nil {
 		rm.stop()
 	}
-	return nil
+	return err
 }
 
 // Close releases the pool, backend and authentication resources.
@@ -422,7 +439,7 @@ func (c *Client) closeResources(ctx context.Context, strategy CloseStrategy, err
 				pl.Cancel()
 			}
 		}
-		if active && strategy != CloseStrategyForce && pool.State() == runspace.StateOpened {
+		if pool.State() == runspace.StateDisconnected || (active && strategy != CloseStrategyForce && pool.State() == runspace.StateOpened) {
 			err = pool.Close(ctx)
 		}
 	}

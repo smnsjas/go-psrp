@@ -53,7 +53,7 @@ func TestSubscribe_Lifecycle(t *testing.T) {
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wse="http://schemas.xmlsoap.org/ws/2004/08/eventing">
   <s:Body>
     <wse:SubscribeResponse>
-      <wse:EnumerationContext>ctx-1</wse:EnumerationContext>
+      <EnumerationContext xmlns="` + wsman.NsEnumeration + `">ctx-1</EnumerationContext>
       <wse:SubscriptionManager>
           <a:Address xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">http://mgr</a:Address>
       </wse:SubscriptionManager>
@@ -224,14 +224,14 @@ func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Co
 		var response string
 		switch body := string(data); {
 		case strings.Contains(body, "<wse:Subscribe "):
-			response = `<SubscribeResponse><EnumerationContext>ctx</EnumerationContext>
-				<SubscriptionManager><Address>http://mgr</Address></SubscriptionManager></SubscribeResponse>`
+			response = `<SubscribeResponse xmlns="` + wsman.NsEventing + `"><EnumerationContext xmlns="` + wsman.NsEnumeration + `">ctx</EnumerationContext>
+				<SubscriptionManager><Address xmlns="` + wsman.NsAddressing + `">http://mgr</Address></SubscriptionManager></SubscribeResponse>`
 		case strings.Contains(body, "<wsen:Pull "):
 			items, err := pull(req.Context(), body)
 			if err != nil {
 				return nil, err
 			}
-			response = "<PullResponse><Items>" + items + "</Items></PullResponse>"
+			response = `<PullResponse xmlns="` + wsman.NsEnumeration + `"><Items>` + items + `</Items></PullResponse>`
 		case strings.Contains(body, "Unsubscribe"):
 			response = "<UnsubscribeResponse/>"
 		default:

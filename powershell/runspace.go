@@ -151,7 +151,7 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 	// Match PowerShell's lowercase startup option and go-psrpcore's
 	// SESSION_CAPABILITY. The older MS-PSRP Create table ends at 2.2.
 	options := map[string]string{
-		"protocolversion": "2.3",
+		"protocolversion": runspace.ClientProtocolVersion,
 	}
 	if b.idleTimeout != "" {
 		options["IdleTimeout"] = b.idleTimeout
@@ -261,7 +261,7 @@ func (b *WSManBackend) Reconnect(ctx context.Context, shellID string) error {
 
 // Reattach connects to an existing disconnected shell using WSManConnectShellEx semantics.
 // This is for NEW clients connecting to a session that was disconnected.
-func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellID string) error {
+func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellID string) (err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -272,6 +272,13 @@ func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellI
 	if err != nil {
 		return fmt.Errorf("get connect fragments: %w", err)
 	}
+	// This local pool now owns a single Connect attempt. Failing it must
+	// not destroy an existing remote shell owned by the previous client.
+	defer func() {
+		if err != nil {
+			pool.Fail(err)
+		}
+	}()
 	payload := base64.StdEncoding.EncodeToString(frags)
 	var data []byte
 	if client, ok := b.client.(interface {

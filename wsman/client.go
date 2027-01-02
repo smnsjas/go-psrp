@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -132,7 +133,23 @@ func (c *Client) Create(ctx context.Context, options map[string]string, creation
 
 // CreateWinRSShell creates a text-based WinRS shell with shell-local settings.
 func (c *Client) CreateWinRSShell(ctx context.Context, options map[string]string, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
+	// encoding/xml silently replaces invalid characters. Do not start a shell
+	// with a different environment or directory than the caller supplied.
+	if !validXMLText(workingDirectory) {
+		return nil, errors.New("invalid WinRS working directory")
+	}
+	for name, value := range environment {
+		if strings.TrimSpace(name) == "" || strings.ContainsRune(name, '=') || !validXMLText(name) || !validXMLText(value) {
+			return nil, errors.New("invalid WinRS environment variable")
+		}
+	}
 	return c.create(ctx, ResourceURIWinRS, options, "", workingDirectory, environment)
+}
+
+func validXMLText(s string) bool {
+	return utf8.ValidString(s) && strings.IndexFunc(s, func(r rune) bool {
+		return (r < ' ' && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff
+	}) < 0
 }
 
 func (c *Client) create(ctx context.Context, resourceURI string, options map[string]string, creationXML, workingDirectory string, environment map[string]string) (*EndpointReference, error) {
@@ -195,7 +212,7 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 
 	var resp createResponse
 	env.WithBody(body)
-	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "ResourceCreated"}, &resp); err != nil {
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsTransfer, Local: "ResourceCreated"}, &resp); err != nil {
 		return nil, fmt.Errorf("create shell: %w", err)
 	}
 	epr := &EndpointReference{
@@ -259,10 +276,11 @@ func (c *Client) command(ctx context.Context, epr *EndpointReference, commandID 
 	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "CommandResponse"}, &resp); err != nil {
 		return "", fmt.Errorf("create command: %w", err)
 	}
-	if !ValidCommandID(resp.CommandID) {
+	id, ok := resp.id()
+	if !ok {
 		return "", errors.New("command response is missing a valid command ID")
 	}
-	return resp.CommandID, nil
+	return id, nil
 }
 
 // Send sends data to a command's input stream.
@@ -342,6 +360,12 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	default:
 	}
 
+	if !validStreamName(stream) {
+		return errors.New("send: invalid stream name")
+	}
+	if (commandID != "" || epr.ResourceURI == ResourceURIWinRS) && !ValidCommandID(commandID) {
+		return errors.New("send: invalid command ID")
+	}
 	env := c.shellRequest(ActionSend, epr)
 
 	// All fragments in a batch target the same command and stream. Build
@@ -361,16 +385,41 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	}
 	body = append(body, "\n</rsp:Send>"...)
 	env.WithBody(body)
-	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "SendResponse"}, &struct{}{}); err != nil {
+	var resp struct {
+		Desired []struct {
+			Name      string `xml:"Name,attr"`
+			CommandID string `xml:"CommandId,attr"`
+		} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell DesiredStream"`
+	}
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "SendResponse"}, &resp); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
+	// DesiredStream is an optional hint for subsequent input. It cannot
+	// redirect this request or acknowledge a different command.
+	if len(resp.Desired) > 1 {
+		return errors.New("send: multiple desired streams")
+	}
+	if len(resp.Desired) == 1 {
+		hint := resp.Desired[0]
+		if !validStreamName(hint.Name) || (hint.CommandID != "" && hint.CommandID != commandID) {
+			return errors.New("send: invalid desired stream")
+		}
+	}
 	return nil
+}
+
+// A StreamName is one token in the advertised stream list (MS-WSMV 2.2.5.7).
+func validStreamName(s string) bool {
+	return s != "" && !strings.ContainsAny(s, " \t\r\n") && validXMLText(s)
 }
 
 var errNoContent = errors.New("missing SOAP envelope (HTTP 204)")
 
 // Receive retrieves output from a command's output streams.
 func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
+	if commandID != "" && !ValidCommandID(commandID) {
+		return nil, errors.New("receive: invalid command ID")
+	}
 	result, err := c.receive(ctx, epr, commandID)
 	// After Connect, Windows can answer the first shell poll with HTTP 204
 	// before APPLICATION_PRIVATE_DATA is ready. Allow one fresh poll only.
@@ -414,11 +463,9 @@ func (c *Client) receive(ctx context.Context, epr *EndpointReference, commandID 
 
 	// MS-PSRP 3.1.5.3.8 discards the entire response, including command
 	// state, if any stream is not stdout. WinRS also carries stderr.
-	if streamNames == shellStreamStdout {
-		for _, stream := range resp.Streams {
-			if stream.Name != shellStreamStdout {
-				return nil, errors.New("receive: unexpected PowerShell stream")
-			}
+	for _, stream := range resp.Streams {
+		if stream.Name != shellStreamStdout && (streamNames != winRSOutputStreams || stream.Name != shellStreamStderr) {
+			return nil, errors.New("receive: unexpected output stream")
 		}
 	}
 	return resp.result(commandID)
@@ -519,6 +566,12 @@ func appendXMLBase64(dst, src []byte) ([]byte, error) {
 
 // Signal targets a command, or the shell itself when commandID is empty.
 func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, code string) error {
+	if commandID != "" && !ValidCommandID(commandID) {
+		return errors.New("signal: invalid command ID")
+	}
+	if !validSignalCode(code) {
+		return errors.New("signal: invalid signal URI")
+	}
 	env := c.shellRequest(ActionSignal, epr)
 	// MS-PSRP 3.1.5.3.9 requires the attribute to be absent for a pool.
 	target := ""
@@ -535,6 +588,18 @@ func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, 
 	}
 
 	return nil
+}
+
+func validSignalCode(code string) bool {
+	switch code {
+	// PowerShell uses crtl_c on the wire, MS-WSMV 2.2.5.6 lists ctrl_c.
+	case SignalCtrlC, SignalCtrlBreak, SignalTerminate, "powershell/signal/ctrl_c", "powershell/signal/crtl_c":
+		return true
+	default:
+		// Custom shell providers can define additional signal URIs.
+		u, err := url.Parse(code)
+		return err == nil && u.IsAbs() && validXMLText(code) && !strings.ContainsRune(code, ' ')
+	}
 }
 
 // Delete deletes a shell.
@@ -603,17 +668,24 @@ func (c *Client) Close() error {
 }
 
 type createResponse struct {
-	Address             string `xml:"Address"`
+	Address             string `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing Address"`
 	ReferenceParameters struct {
-		ResourceURI string `xml:"ResourceURI"`
+		ResourceURI string `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd ResourceURI"`
 		SelectorSet struct {
-			Selectors []Selector `xml:"Selector"`
-		} `xml:"SelectorSet"`
-	} `xml:"ReferenceParameters"`
+			Selectors []Selector `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd Selector"`
+		} `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd SelectorSet"`
+	} `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing ReferenceParameters"`
 }
 
 type commandResponse struct {
-	CommandID string `xml:"CommandId"`
+	CommandIDs []string `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandId"`
+}
+
+func (r commandResponse) id() (string, bool) {
+	if len(r.CommandIDs) != 1 || !ValidCommandID(r.CommandIDs[0]) {
+		return "", false
+	}
+	return r.CommandIDs[0], true
 }
 
 type receiveResponse struct {
@@ -794,14 +866,14 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 	env.WithBody(bodyBytes)
 
 	var resp struct {
-		SubscriptionManager managerReply `xml:"SubscriptionManager"`
-		Expires             string       `xml:"Expires"`
-		EnumerationContext  string       `xml:"EnumerationContext"`
+		SubscriptionManager managerReply `xml:"http://schemas.xmlsoap.org/ws/2004/08/eventing SubscriptionManager"`
+		Expires             string       `xml:"http://schemas.xmlsoap.org/ws/2004/08/eventing Expires"`
+		EnumerationContext  string       `xml:"http://schemas.xmlsoap.org/ws/2004/09/enumeration EnumerationContext"`
 	}
-	if err := c.receiveEnvelope(ctx, env, xml.Name{Local: "SubscribeResponse"}, &resp); err != nil {
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsEventing, Local: "SubscribeResponse"}, &resp); err != nil {
 		return nil, fmt.Errorf("subscribe: %w", err)
 	}
-	if resp.EnumerationContext == "" || strings.TrimSpace(resp.SubscriptionManager.Address) == "" {
+	if strings.TrimSpace(resp.EnumerationContext) == "" || strings.TrimSpace(resp.SubscriptionManager.Address) == "" {
 		return nil, errors.New("subscribe response is missing its pull context or subscription manager")
 	}
 	sub := resp.SubscriptionManager.subscription(resourceURI)
@@ -927,5 +999,5 @@ func (c *Client) pull(ctx context.Context, resourceURI, enumContext string, opts
 		return fmt.Errorf("marshal pull body: %w", err)
 	}
 	env.WithBody(bodyBytes)
-	return c.receiveEnvelope(ctx, env, xml.Name{Local: "PullResponse"}, out)
+	return c.receiveEnvelope(ctx, env, xml.Name{Space: NsEnumeration, Local: "PullResponse"}, out)
 }

@@ -22,6 +22,19 @@ func TestClient_State(t *testing.T) {
 	}
 }
 
+func TestClientObservesBrokenPool(t *testing.T) {
+	pool := runspace.New(&noOpTransport{}, uuid.New())
+	pool.ResumeOpened()
+	c := &Client{connected: true, psrpPool: pool}
+	if !c.IsConnected() {
+		t.Fatal("open pool reported disconnected")
+	}
+	pool.Fail(runspace.ErrBroken)
+	if c.IsConnected() || c.State() != runspace.StateBroken {
+		t.Fatal("client still reported an open pool after dispatch failed")
+	}
+}
+
 func TestClient_Health(t *testing.T) {
 	// 1. Initial State (Unknown)
 	c := &Client{}

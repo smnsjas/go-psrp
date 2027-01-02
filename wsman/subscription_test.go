@@ -77,7 +77,7 @@ func TestSubscriptionManagerRouting(t *testing.T) {
 				case 1:
 					reply = `<s:Envelope xmlns:s="` + NsSoap + `" xmlns:e="` + NsEventing + `" xmlns:w="` + NsWsman + `" xmlns:a="` + NsAddressing + `"><s:Body>
       <e:SubscribeResponse><e:SubscriptionManager><a:Address>` + manager + `</a:Address>` + tc.refs + `</e:SubscriptionManager>
-      <EnumerationContext>ctx</EnumerationContext></e:SubscribeResponse></s:Body></s:Envelope>`
+      <EnumerationContext xmlns="` + NsEnumeration + `">ctx</EnumerationContext></e:SubscribeResponse></s:Body></s:Envelope>`
 				case 2:
 					if !strings.Contains(string(b), ActionUnsubscribe) {
 						t.Error("expected Unsubscribe")

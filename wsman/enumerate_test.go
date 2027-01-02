@@ -79,3 +79,82 @@ func TestEnumerateRejectsPartialListing(t *testing.T) {
 		t.Fatalf("partial result = %+v, err = %v", got, err)
 	}
 }
+
+func TestEnumerateCommandIdentity(t *testing.T) {
+	const first = `<n:EnumerateResponse>` + nextContext + `<w:Items><rsp:Command><rsp:CommandId>job</rsp:CommandId></rsp:Command></w:Items></n:EnumerateResponse>`
+	for _, tc := range []struct {
+		name, item string
+		valid      bool
+	}{
+		{"case sensitive", `<rsp:Command><rsp:CommandId>Job</rsp:CommandId></rsp:Command>`, true},
+		{"duplicate across pages", `<rsp:Command><rsp:CommandId>job</rsp:CommandId></rsp:Command>`, false},
+		{"multiple IDs", `<rsp:Command><rsp:CommandId>a</rsp:CommandId><rsp:CommandId>b</rsp:CommandId></rsp:Command>`, false},
+		{"wrong namespace", `<n:Command><n:CommandId>other</n:CommandId></n:Command>`, false},
+		{"foreign ID", `<rsp:Command><n:CommandId>other</n:CommandId></rsp:Command>`, false},
+		{"wrong resource", `<rsp:Shell><rsp:ShellId>shell</rsp:ShellId></rsp:Shell>`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := enumerationClient(t, NsShell+"/Command", first,
+				`<n:PullResponse><n:Items>`+tc.item+`</n:Items><n:EndOfSequence/></n:PullResponse>`)
+			ids, err := c.EnumerateCommands(t.Context(), "shell")
+			if tc.valid {
+				if err != nil || !slices.Equal(ids, []string{"job", "Job"}) {
+					t.Fatalf("ids = %v, error = %v", ids, err)
+				}
+			} else if err == nil || ids != nil {
+				t.Fatalf("unexpected inventory %v, error = %v", ids, err)
+			}
+		})
+	}
+}
+
+func TestEnumerateResponseNamespaces(t *testing.T) {
+	for _, reply := range []string{
+		`<w:EnumerateResponse><w:Items/></w:EnumerateResponse>`,
+		`<n:EnumerateResponse><s:Items/></n:EnumerateResponse>`,
+		`<n:EnumerateResponse><w:Items><rsp:Shell><n:ShellId>a</n:ShellId></rsp:Shell></w:Items></n:EnumerateResponse>`,
+	} {
+		c := enumerationClient(t, NsShell, reply)
+		if shells, err := c.Enumerate(t.Context()); err == nil || shells != nil {
+			t.Fatalf("accepted wrong namespace in %s", reply)
+		}
+	}
+	c := enumerationClient(t, NsShell, `<n:EnumerateResponse>`+nextContext+`<w:Items/><w:EndOfSequence/></n:EnumerateResponse>`)
+	if shells, err := c.Enumerate(t.Context()); err != nil || len(shells) != 0 {
+		t.Fatalf("optimized end marker: shells = %v, err = %v", shells, err)
+	}
+}
+
+func TestEnumerateRejectsRepeatedPage(t *testing.T) {
+	// No end marker or third response. The client must reject the duplicate
+	// before requesting another page, even if the context never changes.
+	const shell = `<rsp:Shell><rsp:ShellId>A</rsp:ShellId></rsp:Shell>`
+	const command = `<rsp:Command><rsp:CommandId>job</rsp:CommandId></rsp:Command>`
+	first := func(items string) string {
+		return `<n:EnumerateResponse>` + nextContext + `<w:Items>` + items + `</w:Items></n:EnumerateResponse>`
+	}
+	pull := func(items string) string {
+		return `<n:PullResponse>` + nextContext + `<n:Items>` + items + `</n:Items></n:PullResponse>`
+	}
+	for _, replies := range [][]string{
+		{first(shell + shell)},
+		{first(shell), pull(shell)},
+		{first(shell), pull(`<rsp:Shell><rsp:ShellId>a</rsp:ShellId></rsp:Shell>`)},
+		{first(shell), pull(command)},
+	} {
+		c := enumerationClient(t, NsShell, replies...)
+		if shells, err := c.Enumerate(t.Context()); err == nil || shells != nil {
+			t.Fatalf("invalid shell page returned %v, error = %v", shells, err)
+		}
+	}
+	for _, replies := range [][]string{
+		{first(command + command)},
+		{first(command), pull(command)},
+		{first(command), pull(shell)},
+	} {
+		c := enumerationClient(t, NsShell+"/Command", replies...)
+		if ids, err := c.EnumerateCommands(t.Context(), "shell"); err == nil || ids != nil {
+			t.Fatalf("invalid command page returned %v, error = %v", ids, err)
+		}
+	}
+}

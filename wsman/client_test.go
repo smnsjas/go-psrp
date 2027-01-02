@@ -31,7 +31,7 @@ func TestClient_Create(t *testing.T) {
             xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd"
             xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
   <s:Body>
-    <w:ResourceCreated>
+    <t:ResourceCreated xmlns:t="http://schemas.xmlsoap.org/ws/2004/09/transfer">
       <a:Address>http://localhost:5985/wsman</a:Address>
       <a:ReferenceParameters>
         <w:ResourceURI>http://schemas.microsoft.com/powershell/Microsoft.PowerShell</w:ResourceURI>
@@ -39,7 +39,7 @@ func TestClient_Create(t *testing.T) {
           <w:Selector Name="ShellID">11111111-1111-1111-1111-111111111111</w:Selector>
         </w:SelectorSet>
       </a:ReferenceParameters>
-    </w:ResourceCreated>
+    </t:ResourceCreated>
   </s:Body>
 </s:Envelope>`
 		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
@@ -50,7 +50,8 @@ func TestClient_Create(t *testing.T) {
 
 	client := NewClient(server.URL, transport.NewHTTPTransport())
 
-	epr, err := client.Create(context.Background(), nil, "")
+	const protocol, version, handshake = "protocolversion", "2.3", "aGk="
+	epr, err := client.Create(context.Background(), map[string]string{protocol: version}, handshake)
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
@@ -75,6 +76,22 @@ func TestClient_Create(t *testing.T) {
 	if !strings.Contains(receivedBody, ResourceURIPowerShell) {
 		t.Errorf("request missing PowerShell resource URI")
 	}
+	var wire struct {
+		Option Option `xml:"Header>OptionSet>Option"`
+		Shell  struct {
+			ID       string `xml:"ShellId,attr"`
+			Input    string `xml:"InputStreams"`
+			Output   string `xml:"OutputStreams"`
+			Creation string `xml:"http://schemas.microsoft.com/powershell creationXml"`
+		} `xml:"Body>Shell"`
+	}
+	if err := xml.Unmarshal([]byte(receivedBody), &wire); err != nil {
+		t.Fatal(err)
+	}
+	want := Option{Name: protocol, MustComply: xmlTrue, Value: version}
+	if wire.Option != want || wire.Shell.ID == "" || wire.Shell.Input != "stdin pr" || wire.Shell.Output != shellStreamStdout || wire.Shell.Creation != handshake {
+		t.Errorf("PowerShell creation = %+v", wire)
+	}
 }
 
 func TestCreateRejectsInvalidShellSelectors(t *testing.T) {
@@ -93,7 +110,7 @@ func TestCreateRejectsInvalidShellSelectors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, `<Envelope xmlns="`+NsSoap+`"><Body>
-					<ResourceCreated><ReferenceParameters><SelectorSet>`+test.selectors+`</SelectorSet>
+					<ResourceCreated xmlns="`+NsTransfer+`"><ReferenceParameters xmlns="`+NsAddressing+`"><SelectorSet xmlns="`+NsWsman+`">`+test.selectors+`</SelectorSet>
 					</ReferenceParameters></ResourceCreated></Body></Envelope>`)
 			}))
 			defer server.Close()
@@ -197,6 +214,98 @@ func TestClient_Send(t *testing.T) {
 	}
 }
 
+func TestSendDesiredStream(t *testing.T) {
+	const desired = `<DesiredStream Name="stdin" CommandId="job"/>`
+	for _, tc := range []struct {
+		hint  string
+		valid bool
+	}{
+		{desired, true},
+		{`<DesiredStream Name="pr"/>`, true},
+		{`<DesiredStream Name="stdin" CommandId="other"/>`, false},
+		{`<DesiredStream/>`, false},
+		{desired + desired, false},
+	} {
+		tr := transport.NewHTTPTransport()
+		tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			_ = req.Body.Close()
+			body := shellAck(ActionSendResponse, `<SendResponse xmlns="`+NsShell+`">`+tc.hint+`</SendResponse>`)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}}
+		c := NewClient("https://example.test/wsman", tr)
+		if err := c.Send(t.Context(), dummyEPR(), "job", "stdin", nil); (err == nil) != tc.valid {
+			t.Errorf("Send(%q) = %v", tc.hint, err)
+		}
+	}
+}
+
+func TestShellReplyNamespaces(t *testing.T) {
+	const selector = `<SelectorSet xmlns="` + NsWsman + `"><Selector Name="ShellId">id</Selector></SelectorSet>`
+	const created = `<ResourceCreated xmlns="` + NsTransfer + `"><ReferenceParameters xmlns="` + NsAddressing + `">` +
+		selector + `</ReferenceParameters></ResourceCreated>`
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	var reply string
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}}
+	for _, ns := range []string{NsTransfer, NsAddressing, NsWsman} {
+		reply = shellAck(ActionCreateResponse, strings.Replace(created, ns, "urn:foreign", 1))
+		if epr, err := c.Create(t.Context(), nil, ""); err == nil || epr != nil {
+			t.Errorf("accepted shell reference with foreign %s namespace", ns)
+		}
+	}
+	for _, ids := range []string{`<CommandId xmlns="urn:foreign">a</CommandId>`, `<CommandId>a</CommandId><CommandId>b</CommandId>`} {
+		reply = shellAck(ActionCommandResponse, `<CommandResponse xmlns="`+NsShell+`">`+ids+`</CommandResponse>`)
+		if id, err := c.Command(t.Context(), dummyEPR(), "", ""); err == nil || id != "" {
+			t.Errorf("accepted invalid command identity %q", ids)
+		}
+	}
+}
+
+func TestRejectInvalidShellInput(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(*http.Request) (*http.Response, error) {
+		t.Fatal("invalid input was sent")
+		return nil, nil
+	}}
+	c := NewClient("https://example.test/wsman", tr)
+	ctx, epr := t.Context(), dummyEPR()
+	for _, env := range []map[string]string{
+		{"": "value"}, {"a=b": ""}, {"bad\x00name": ""}, {"CTRL": "a\x1fb"}, {"UTF8": "\xff"},
+	} {
+		if _, err := c.CreateWinRSShell(ctx, nil, "", env); err == nil {
+			t.Error("accepted invalid environment variable")
+		}
+	}
+	if _, err := c.CreateWinRSShell(ctx, nil, "bad\x00dir", nil); err == nil {
+		t.Error("accepted invalid working directory")
+	}
+	for _, name := range []string{"", "foo bar", "foo\nbar", "\x00"} {
+		if err := c.Send(ctx, epr, "", name, nil); err == nil {
+			t.Errorf("accepted stream %q", name)
+		}
+	}
+	const invalidID = "job\x00"
+	if err := c.Send(ctx, epr, invalidID, "stdin", nil); err == nil {
+		t.Error("accepted invalid Send target")
+	}
+	if _, err := c.Receive(ctx, epr, invalidID); err == nil {
+		t.Error("accepted invalid Receive target")
+	}
+	if err := c.Signal(ctx, epr, invalidID, SignalTerminate); err == nil {
+		t.Error("accepted invalid Signal target")
+	}
+	if err := c.Signal(ctx, epr, "", ""); err == nil {
+		t.Error("accepted empty Signal code")
+	}
+	epr.ResourceURI = ResourceURIWinRS
+	if err := c.Send(ctx, epr, "", "stdin", nil); err == nil {
+		t.Error("accepted WinRS input without a command target")
+	}
+}
+
 // TestClient_Receive verifies the Receive operation.
 func TestClient_Receive(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -253,11 +362,16 @@ func TestCommandAcknowledgments(t *testing.T) {
 
 // TestClient_Signal verifies the Signal operation.
 func TestClient_Signal(t *testing.T) {
+	const id = "command&1"
 	for _, tc := range []struct {
 		name, commandID, code string
 	}{
 		{"shell target", "", SignalCtrlC},
-		{"pipeline", "command&1", SignalTerminate},
+		{"pipeline", id, SignalTerminate},
+		{"break", id, SignalCtrlBreak},
+		{"specified PowerShell stop", id, "powershell/signal/ctrl_c"},
+		{"native PowerShell stop", id, "powershell/signal/crtl_c"},
+		{"extension", id, "urn:custom:interrupt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -304,10 +418,7 @@ func TestClient_Delete(t *testing.T) {
 		_, _ = r.Body.Read(body)
 		receivedBody = string(body)
 
-		response := `<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
-  <s:Body/>
-</s:Envelope>`
+		response := shellAck(ActionDeleteResponse, "")
 		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(response))
@@ -405,6 +516,23 @@ func TestReceiveRejectsInvalidCommand(t *testing.T) {
 	}
 }
 
+func TestReceiveWinRSRejectsUnrequestedStreams(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		reply := shellAck(ActionReceiveResponse, `<ReceiveResponse xmlns="`+NsShell+`">
+			<Stream Name="stdout" CommandId="cmd">YQ==</Stream><Stream Name="other" CommandId="cmd"/>
+			<CommandState CommandId="cmd" State="Done"/></ReceiveResponse>`)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+	}}
+	epr := dummyEPR()
+	epr.ResourceURI = ResourceURIWinRS
+	c := NewClient("https://example.test/wsman", tr)
+	if result, err := c.Receive(t.Context(), epr, "cmd"); err == nil || result != nil {
+		t.Fatalf("accepted unrequested WinRS stream: %+v, %v", result, err)
+	}
+}
+
 func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
   <Body><ReceiveResponse xmlns="http://schemas.microsoft.com/wbem/wsman/1/windows/shell">
@@ -436,18 +564,32 @@ func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 }
 
 func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
-	const envValue = "<name>&value"
+	const envName, envValue = "TEST", "<name>&value"
+	const codePage, encoding, idle = "WINRS_CODEPAGE", "1252", "PT90S"
 	const dir = `C:\A&B café`
 	const command = "cmd.exe"
+	type variable struct {
+		Name  string `xml:"Name,attr"`
+		Value string `xml:",chardata"`
+	}
+	type settings struct {
+		WorkingDirectory string   `xml:"WorkingDirectory"`
+		Idle             string   `xml:"IdleTimeOut"`
+		InputStreams     string   `xml:"InputStreams"`
+		OutputStreams    string   `xml:"OutputStreams"`
+		Variable         variable `xml:"Environment>Variable"`
+	}
+	want := settings{
+		WorkingDirectory: dir, Idle: idle, InputStreams: "stdin", OutputStreams: winRSOutputStreams,
+		Variable: variable{Name: envName, Value: envValue},
+	}
 	args := []string{"/c", `echo "café" & more`, ""}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
-			Body struct {
-				Shell *struct {
-					WorkingDirectory string `xml:"WorkingDirectory"`
-					OutputStreams    string `xml:"OutputStreams"`
-					Variable         string `xml:"Environment>Variable"`
-				} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Shell"`
+			Timeout string   `xml:"Header>OperationTimeout"`
+			Options []Option `xml:"Header>OptionSet>Option"`
+			Body    struct {
+				Shell       *settings `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Shell"`
 				CommandLine *struct {
 					Command   string   `xml:"Command"`
 					Arguments []string `xml:"Arguments"`
@@ -461,10 +603,15 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 		}
 		var reply string
 		if shell := request.Body.Shell; shell != nil {
-			if shell.WorkingDirectory != dir || shell.Variable != envValue || shell.OutputStreams != "stdout stderr" {
+			if *shell != want || request.Timeout != "PT60S" {
 				t.Errorf("shell settings = %+v", shell)
 			}
-			reply = `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">shell</Selector></SelectorSet></ReferenceParameters></ResourceCreated>`
+			if !slices.Equal(request.Options, []Option{{Name: codePage, Value: encoding}}) {
+				t.Errorf("options = %+v", request.Options)
+			}
+			reply = `<ResourceCreated xmlns="` + NsTransfer + `"><ReferenceParameters xmlns="` + NsAddressing + `">
+			  <SelectorSet xmlns="` + NsWsman + `"><Selector Name="ShellId">shell</Selector></SelectorSet>
+			</ReferenceParameters></ResourceCreated>`
 		} else if cmd := request.Body.CommandLine; cmd != nil {
 			if cmd.Command != command || !slices.Equal(cmd.Arguments, args) {
 				t.Errorf("command settings = %+v", cmd)
@@ -478,7 +625,8 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 	}))
 	defer server.Close()
 	client := NewClient(server.URL, transport.NewHTTPTransport())
-	epr, err := client.CreateWinRSShell(context.Background(), nil, dir, map[string]string{"TEST": envValue})
+	options := map[string]string{codePage: encoding, "IdleTimeout": idle}
+	epr, err := client.CreateWinRSShell(context.Background(), options, dir, map[string]string{envName: envValue})
 	if err != nil {
 		t.Fatal(err)
 	}

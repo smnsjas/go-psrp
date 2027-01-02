@@ -7,6 +7,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
@@ -75,7 +76,7 @@ func (c *Client) ExecuteStreamWithInput(ctx context.Context, script string) (*St
 
 func (c *Client) executeStreamInternal(ctx context.Context, script string, closeInput bool) (*StreamResult, error) {
 	c.mu.Lock()
-	if c.closed || !c.connected || c.needsRepair {
+	if c.closed || !c.connectionHealthyLocked() {
 		c.mu.Unlock()
 		return nil, ErrNotConnected
 	}
@@ -161,17 +162,24 @@ func (c *Client) watchPipeline(ctx context.Context, pl *pipeline.Pipeline, relea
 
 // SendInput sends data to the pipeline input stream.
 func (sr *StreamResult) SendInput(ctx context.Context, data interface{}) error {
-	return sr.pipeline.SendInput(ctx, data)
+	return sr.inputResult(sr.pipeline.SendInput(ctx, data))
 }
 
 // SendInputBatch sends multiple input items to the pipeline in a single
 // transport operation. Each item becomes a separate pipeline input object,
 // and the transport splits the batch to respect envelope limits.
 func (sr *StreamResult) SendInputBatch(ctx context.Context, items []interface{}) error {
-	return sr.pipeline.SendInputBatch(ctx, items)
+	return sr.inputResult(sr.pipeline.SendInputBatch(ctx, items))
 }
 
 // CloseInput closes the pipeline input stream.
 func (sr *StreamResult) CloseInput(ctx context.Context) error {
-	return sr.pipeline.CloseInput(ctx)
+	return sr.inputResult(sr.pipeline.CloseInput(ctx))
+}
+
+func (sr *StreamResult) inputResult(err error) error {
+	if err != nil && wsman.IsFault(err) {
+		sr.pipeline.Fail(err)
+	}
+	return err
 }

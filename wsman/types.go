@@ -87,9 +87,9 @@ type Pull struct {
 // PullResponse represents the response to a Pull request.
 type PullResponse struct {
 	XMLName            xml.Name `xml:"PullResponse"`
-	EnumerationContext string   `xml:"EnumerationContext"`
-	Items              Items    `xml:"Items"`
-	EndOfSequence      *string  `xml:"EndOfSequence"` // Present if no more items
+	EnumerationContext string   `xml:"http://schemas.xmlsoap.org/ws/2004/09/enumeration EnumerationContext"`
+	Items              Items    `xml:"http://schemas.xmlsoap.org/ws/2004/09/enumeration Items"`
+	EndOfSequence      *string  `xml:"http://schemas.xmlsoap.org/ws/2004/09/enumeration EndOfSequence"` // Present if no more items
 }
 
 // Items contains the pulled elements (raw XML).

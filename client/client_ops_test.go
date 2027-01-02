@@ -114,7 +114,7 @@ func TestClient_Execute_Mock(t *testing.T) {
 			// Send messages
 			go func() {
 				defer func() { _ = pw.Close() }()
-				tt.setupMessages(t, pipelineFixture{pw, <-id})
+				tt.setupMessages(t, pipelineFixture{pw, c.psrpPool.ID(), <-id})
 			}()
 
 			select {
@@ -237,13 +237,13 @@ func sendOutput(t *testing.T, w io.Writer, data any) {
 
 type pipelineFixture struct {
 	io.Writer
-	id uuid.UUID
+	pool, id uuid.UUID
 }
 
 func sendMsg(t *testing.T, w io.Writer, msg *messages.Message) {
 	if fixture, ok := w.(pipelineFixture); ok {
 		msg.PipelineID = fixture.id
-		msg.RunspaceID = uuid.Nil
+		msg.RunspaceID = fixture.pool
 	}
 	blob, err := msg.Encode()
 	if err != nil {

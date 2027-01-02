@@ -112,6 +112,7 @@ type uploadFixtureStep struct {
 }
 
 type uploadFixture struct {
+	poolID            uuid.UUID
 	t                 *testing.T
 	assembler         *fragments.Assembler
 	steps             []uploadFixtureStep
@@ -125,13 +126,13 @@ type uploadFixture struct {
 
 func newUploadFixture(t *testing.T, steps []uploadFixtureStep) (*Client, *uploadFixture) {
 	t.Helper()
-	fixture := &uploadFixture{t: t, assembler: fragments.NewOrderedAssembler(64 << 10), steps: steps}
+	fixture := &uploadFixture{t: t, poolID: uuid.New(), assembler: fragments.NewOrderedAssembler(64 << 10), steps: steps}
 	backend := &MockBackend{PrepareFunc: fixture.prepare}
 	client := &Client{
 		config:    DefaultConfig(),
 		backend:   backend,
 		connected: true,
-		psrpPool:  runspace.New(&DummyReadWriter{WriteFunc: fixture.write}, uuid.New()),
+		psrpPool:  runspace.New(&DummyReadWriter{WriteFunc: fixture.write}, fixture.poolID),
 		semaphore: newPoolSemaphore(1, 0, time.Second),
 	}
 	client.psrpPool.ResumeOpened()
@@ -151,7 +152,7 @@ func (f *uploadFixture) prepare(ctx context.Context, p *pipeline.Pipeline, _ str
 	f.eof = make(chan struct{})
 	var queue bytes.Buffer
 	if !step.dropReply {
-		writer := pipelineFixture{&queue, p.ID()}
+		writer := pipelineFixture{&queue, f.poolID, p.ID()}
 		if step.result != nil {
 			sendOutput(f.t, writer, step.result)
 		}

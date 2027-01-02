@@ -22,8 +22,8 @@ func (f Filter) MarshalXML(e *xml.Encoder, start xml.StartElement) error {
 // A subscription manager can carry address headers in either of the two
 // WS-Addressing 2004 reference containers. Only copy known, typed fields.
 type managerReferences struct {
-	ResourceURI string     `xml:"ResourceURI"`
-	Selectors   []Selector `xml:"SelectorSet>Selector"`
+	ResourceURI string     `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd ResourceURI"`
+	Selectors   []Selector `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd SelectorSet>Selector"`
 	Identifier  struct {
 		XMLName xml.Name
 		Value   string `xml:",chardata"`
@@ -31,9 +31,9 @@ type managerReferences struct {
 }
 
 type managerReply struct {
-	Address    string            `xml:"Address"`
-	Parameters managerReferences `xml:"ReferenceParameters"`
-	Properties managerReferences `xml:"ReferenceProperties"`
+	Address    string            `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing Address"`
+	Parameters managerReferences `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing ReferenceParameters"`
+	Properties managerReferences `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing ReferenceProperties"`
 }
 
 func (m managerReply) subscription(source string) *Subscription {

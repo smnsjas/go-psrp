@@ -285,7 +285,11 @@ func TestWSManBackend_Reattach(t *testing.T) {
 	if err := backend.Reattach(t.Context(), pool, mockShellID); !errors.Is(err, mock.connectErr) || disconnects != 0 {
 		t.Fatalf("failed Connect: %v, disconnects=%d", err, disconnects)
 	}
+	if pool.State() != runspace.StateBroken {
+		t.Fatalf("failed Connect left pool in %v", pool.State())
+	}
 	mock.connectErr = nil
+	pool = runspace.New(transport, uuid.New())
 	err := backend.Reattach(t.Context(), pool, mockShellID)
 	if !errors.Is(err, runspace.ErrProtocolViolation) || !errors.Is(err, disconnectErr) || disconnects != 1 {
 		t.Fatalf("invalid handshake: %v, disconnects=%d", err, disconnects)

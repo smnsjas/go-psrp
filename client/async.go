@@ -34,7 +34,7 @@ func (c *Client) PendingPipelineCount() int {
 // command mapping for a new client. Only the startup operation uses ctx.
 func (c *Client) ExecuteAsync(ctx context.Context, script string) (string, error) {
 	c.mu.Lock()
-	if c.closed || !c.connected || c.needsRepair {
+	if c.closed || !c.connectionHealthyLocked() {
 		c.mu.Unlock()
 		return "", ErrNotConnected
 	}
@@ -83,7 +83,8 @@ func (c *Client) rememberJob(session context.Context, id string, job *asyncJob) 
 }
 
 // recoveryReader records whether we have consumed any of the PSRP stream.
-// A failed first poll must not signal the original job or lose its mapping.
+// An interrupted first poll preserves the original mapping. A server
+// fault is terminal even before any output arrives.
 type recoveryReader struct {
 	io.Reader
 	started bool
@@ -92,14 +93,14 @@ type recoveryReader struct {
 func (r *recoveryReader) Read(b []byte) (int, error) {
 	n, err := r.Reader.Read(b)
 	var corrupt *wsman.StreamDecodeError
-	if n > 0 || errors.As(err, &corrupt) {
+	if n > 0 || errors.As(err, &corrupt) || wsman.IsFault(err) {
 		r.started = true
 	}
 	return n, err
 }
 
 // RecoverPipelineOutput consumes a known job once. After the first bytes arrive,
-// errors can indicate partial output. A failure before any local bytes keeps
+// errors can indicate partial output. A transport interruption before any local bytes keeps
 // the job available, but a lost server reply can still mean missing output.
 // Callers must treat ErrOutcomeUnknown as an indeterminate result.
 func (c *Client) RecoverPipelineOutput(ctx context.Context, shellID, commandID string) (*Result, error) {
@@ -114,7 +115,7 @@ func (c *Client) RecoverPipelineOutput(ctx context.Context, shellID, commandID s
 	c.mu.Lock()
 	job := c.jobs[key]
 	pool, backend, session := c.psrpPool, c.backend, c.session
-	if !c.connected || c.closed || c.needsRepair || pool == nil || backend == nil {
+	if c.closed || !c.connectionHealthyLocked() || pool == nil || backend == nil {
 		c.mu.Unlock()
 		return nil, ErrNotConnected
 	}

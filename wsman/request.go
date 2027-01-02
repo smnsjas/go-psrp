@@ -50,6 +50,13 @@ func (o RequestOptions) Validate() error {
 	return nil
 }
 
+// ShellLocales returns the effective message and data languages for a shell.
+// Clients resuming the shell must reuse both values (MS-WSMV 3.1.4.5.2).
+func (o RequestOptions) ShellLocales() (locale, dataLocale string) {
+	locale = cmp.Or(o.Locale, "en-US")
+	return locale, cmp.Or(o.DataLocale, locale)
+}
+
 // NewClientWithOptions creates a client with a fixed request policy.
 func NewClientWithOptions(endpoint string, tr *transport.HTTPTransport, opts RequestOptions) (*Client, error) {
 	if err := opts.Validate(); err != nil {
@@ -84,17 +91,17 @@ func (c *Client) newRequest(action string) *request {
 		WithReplyTo(AddressAnonymous).
 		WithSessionID(c.SessionID())
 
-	locale := c.options.Locale
+	locale, dataLocale := c.options.Locale, cmp.Or(c.options.DataLocale, c.options.Locale)
 	switch action {
 	// Keep the shell's locale and data locale stable for its entire lifetime.
 	case ActionCreate, ActionCommand, ActionSend, ActionReceive, ActionSignal,
 		ActionConnect, ActionDisconnect, ActionReconnect, ActionDelete:
-		locale = cmp.Or(locale, "en-US")
+		locale, dataLocale = c.options.ShellLocales()
 	}
 	if locale != "" {
 		env.WithLocale(locale)
 	}
-	if dataLocale := cmp.Or(c.options.DataLocale, locale); dataLocale != "" {
+	if dataLocale != "" {
 		env.WithDataLocale(dataLocale)
 	}
 

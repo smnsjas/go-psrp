@@ -16,14 +16,14 @@ import (
 	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
-const pullTimeout = "PT20S"
+const (
+	pullTimeout = "PT20S"
+	shellLocale = "en-US"
+)
 
 func TestRequestHeaderDefaults(t *testing.T) {
 	c := NewClient("", nil)
-	const (
-		shellLocale = "en-US"
-		standard    = "PT60S"
-	)
+	const standard = "PT60S"
 	for _, tc := range []struct {
 		action, timeout, locale string
 	}{
@@ -57,6 +57,27 @@ func TestRequestHeaderDefaults(t *testing.T) {
 				t.Fatalf("locale %v, data locale %v", h.Locale, h.DataLocale)
 			}
 		})
+	}
+}
+
+func TestShellLocales(t *testing.T) {
+	const (
+		messageLang = "es-ES"
+		dataLang    = "zh-Hant-TW"
+	)
+	for _, tc := range []struct {
+		opts         RequestOptions
+		locale, data string
+	}{
+		{RequestOptions{}, shellLocale, shellLocale},
+		{RequestOptions{Locale: messageLang}, messageLang, messageLang},
+		{RequestOptions{DataLocale: dataLang}, shellLocale, dataLang},
+		{RequestOptions{Locale: messageLang, DataLocale: dataLang}, messageLang, dataLang},
+	} {
+		locale, data := tc.opts.ShellLocales()
+		if locale != tc.locale || data != tc.data {
+			t.Errorf("ShellLocales(%+v) = %q, %q", tc.opts, locale, data)
+		}
 	}
 }
 
@@ -97,6 +118,11 @@ func shellSOAPBody(t *testing.T, req *http.Request) []byte {
 	return body
 }
 
+func shellAck(action, body string) string {
+	return `<Envelope xmlns="` + NsSoap + `"><Header><Action xmlns="` + NsAddressing + `">` +
+		action + `</Action></Header><Body>` + body + `</Body></Envelope>`
+}
+
 func TestShellWireHeaders(t *testing.T) {
 	tr := transport.NewHTTPTransport()
 	opts := RequestOptions{Locale: "es-MX", DataLocale: "de-DE"}
@@ -112,6 +138,7 @@ func TestShellWireHeaders(t *testing.T) {
 			MustUnderstand bool   `xml:"http://www.w3.org/2003/05/soap-envelope mustUnderstand,attr"`
 		}
 		var wire struct {
+			Action     string       `xml:"Header>Action"`
 			MessageID  string       `xml:"Header>MessageID"`
 			SessionID  string       `xml:"Header>SessionId"`
 			Locale     localeHeader `xml:"Header>Locale"`
@@ -128,11 +155,12 @@ func TestShellWireHeaders(t *testing.T) {
 		}
 		seen[id] = true
 		if wire.SessionID != c.SessionID() || wire.MaxSize != 500*1024 ||
-			wire.Locale.Lang != opts.Locale || wire.DataLocale.Lang != opts.DataLocale ||
-			wire.DataLocale.MustUnderstand || wire.Value != "é東京" {
+			wire.Locale != (localeHeader{Lang: opts.Locale}) || wire.DataLocale != (localeHeader{Lang: opts.DataLocale}) ||
+			wire.Value != "é東京" {
 			t.Fatalf("incorrect shell request: %+v", wire)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		reply := shellAck(wire.Action+"Response", "")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	}}
 	actions := []string{ActionCreate, ActionCommand, ActionSend, ActionReceive, ActionSignal,
 		ActionDisconnect, ActionReconnect, ActionConnect, ActionDelete}
@@ -269,7 +297,8 @@ func TestShellLifecycleTargets(t *testing.T) {
 			if wire.Action != tc.action || wire.To != epr.Address || wire.Resource != epr.ResourceURI || wire.Selector != epr.Selectors[0] {
 				t.Errorf("unexpected shell target for %s: %+v", tc.action, wire)
 			}
-			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			reply := shellAck(wire.Action+"Response", "")
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
 		}}
 		if err := tc.send(t.Context(), epr); err != nil {
 			t.Fatal(err)
@@ -303,7 +332,8 @@ func TestReconnectResourceURI(t *testing.T) {
 		if wire.Body == nil || len(wire.Body.Content) != 0 {
 			t.Fatal("expected an empty SOAP body for shell Reconnect")
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		reply := shellAck(ActionReconnectResponse, "")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
 	}}
 	if err := client.Reconnect(t.Context(), selector.Value); err != nil {
 		t.Fatal(err)
@@ -314,6 +344,51 @@ func TestReconnectResourceURI(t *testing.T) {
 	}
 	if err := client.ReconnectWithResourceURI(t.Context(), selector.Value, ""); err == nil {
 		t.Fatal("accepted missing resource URI")
+	}
+}
+
+func TestShellLifecycleAcknowledgments(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	epr := dummyEPR()
+	ctx := t.Context()
+	for _, tc := range []struct {
+		action string
+		call   func() error
+	}{
+		{ActionDeleteResponse, func() error { return c.Delete(ctx, epr) }},
+		{ActionDisconnectResponse, func() error { return c.Disconnect(ctx, epr) }},
+		{ActionReconnectResponse, func() error { return c.Reconnect(ctx, epr.ShellID()) }},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			var reply string
+			tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+				_ = req.Body.Close()
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(reply))}, nil
+			}}
+			for _, invalid := range []string{
+				"", `<Envelope xmlns="` + NsSoap + `"><Body/></Envelope>`,
+				shellAck(ActionSignalResponse, ""),
+				strings.Replace(shellAck(tc.action, ""), NsAddressing, "urn:wrong", 1),
+			} {
+				reply = invalid
+				if err := tc.call(); err == nil {
+					t.Errorf("accepted %q", invalid)
+				}
+			}
+			reply = shellAck(tc.action, "")
+			if err := tc.call(); err != nil {
+				t.Fatal(err)
+			}
+			reply = shellAck(tc.action, `<Resource xmlns="urn:resource"/>`)
+			if err := tc.call(); (err == nil) != (tc.action == ActionDeleteResponse) {
+				t.Errorf("unexpected result for resource body: %v", err)
+			}
+			reply = `<Envelope xmlns="` + NsSoap + `"><Body><Fault><Code><Value>Sender</Value></Code><Reason><Text>rejected</Text></Reason></Fault></Body></Envelope>`
+			if err := tc.call(); !IsFault(err) {
+				t.Errorf("expected SOAP fault, got %v", err)
+			}
+		})
 	}
 }
 
@@ -329,9 +404,9 @@ func TestSOAPResponseCorrelation(t *testing.T) {
 		status               int
 		wantError, wantFault bool
 	}{
-		{"omitted", "", 200, false, false},
+		{"omitted", "", 200, true, false},
 		{"matching", action + reply, 200, false, false},
-		{"unrelated", reply + `<a:RelatesTo RelationshipType="x:Trace">other</a:RelatesTo>`, 200, false, false},
+		{"unrelated", action + reply + `<a:RelatesTo RelationshipType="x:Trace">other</a:RelatesTo>`, 200, false, false},
 		{"different request", action + other, 200, true, false},
 		{"conflicting replies", other + reply, 200, true, false},
 		{"different operation", `<a:Action>` + ActionSendResponse + `</a:Action>`, 200, true, false},
@@ -342,7 +417,7 @@ func TestSOAPResponseCorrelation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			body := ""
 			if test.status == http.StatusInternalServerError {
-				body = `<Fault><Code><Value>Sender</Value></Code></Fault>`
+				body = `<Fault><Code><Value>Sender</Value></Code><Reason><Text>rejected</Text></Reason></Fault>`
 			}
 			data := `<Envelope xmlns="` + NsSoap + `" xmlns:a="` + NsAddressing + `" xmlns:x="urn:trace">
 				<Header>` + test.header + `</Header><Body>` + body + `</Body></Envelope>`
@@ -363,7 +438,7 @@ func TestSOAPResponseCorrelation(t *testing.T) {
 }
 
 func TestSOAPResponseSize(t *testing.T) {
-	const envelope = `<Envelope xmlns="` + NsSoap + `"><Body/></Envelope>`
+	envelope := shellAck(ActionDeleteResponse, "")
 	tr := transport.NewHTTPTransport()
 	c := NewClient("https://example.test/wsman", tr)
 	reply := envelope + strings.Repeat(" ", 512000-len(envelope))
