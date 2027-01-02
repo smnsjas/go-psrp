@@ -8,6 +8,8 @@
 
 PowerShell Remoting Protocol client for Go with multiple transport layers.
 
+See the [protocol compliance matrix](docs/protocol.md) for specification sections, regression tests and known limits.
+
 ## Build and run
 
 Use **Go 1.27.5** from the root of this `go-psrp` checkout. The first build

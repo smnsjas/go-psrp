@@ -156,6 +156,12 @@ func checkHandshake(t *testing.T, body string, create bool) string {
 	if !req.Option.Required || req.Option.Name != name || req.Option.Value != version {
 		t.Errorf("unexpected handshake option %+v", req.Option)
 	}
+	checkHandshakeMessages(t, data, second)
+	return req.Shell.ID
+}
+
+func checkHandshakeMessages(t *testing.T, data string, second messages.MessageType) {
+	t.Helper()
 	raw, err := base64.StdEncoding.DecodeString(data)
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +181,6 @@ func checkHandshake(t *testing.T, body string, create bool) string {
 	if reader.Len() != 0 {
 		t.Error("unexpected additional handshake data")
 	}
-	return req.Shell.ID
 }
 
 func TestWSManCreateHandshake(t *testing.T) {
