@@ -3,12 +3,19 @@ package wsman
 import (
 	"cmp"
 	"errors"
+	"math"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/wsman/transport"
+)
+
+// MS-WSMV 3.2.2 bounds the entire operation timer, including network delay.
+const (
+	networkDelay        = 5 * time.Second
+	maxOperationTimeout = math.MaxUint32*time.Millisecond - networkDelay
 )
 
 // RequestOptions controls SOAP request headers. The zero value preserves
@@ -27,7 +34,7 @@ type RequestOptions struct {
 
 var languageTag = regexp.MustCompile(`^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$`)
 
-// Validate checks the shape of language tags and rejects negative durations.
+// Validate checks language tags and the WSMan client timer range.
 func (o RequestOptions) Validate() error {
 	for _, tag := range []string{o.Locale, o.DataLocale} {
 		if tag != "" && !languageTag.MatchString(tag) {
@@ -36,6 +43,9 @@ func (o RequestOptions) Validate() error {
 	}
 	if o.OperationTimeout < 0 || o.ReceiveTimeout < 0 {
 		return errors.New("WSMan operation and receive timeouts must be nonnegative")
+	}
+	if o.OperationTimeout > maxOperationTimeout || o.ReceiveTimeout > maxOperationTimeout {
+		return errors.New("WSMan operation or receive timeout exceeds the client timer limit")
 	}
 	return nil
 }
@@ -89,6 +99,8 @@ func (c *Client) newRequest(action string) *request {
 	}
 
 	req := &request{Envelope: env}
+	// MS-WSMV 3.2.4.1.2 recommends 60 seconds. Use shorter application
+	// budgets for polling so an idle server releases each request sooner.
 	switch action {
 	case ActionReceive:
 		req.setTimeout(cmp.Or(c.options.ReceiveTimeout, time.Second))
@@ -102,6 +114,11 @@ func (c *Client) newRequest(action string) *request {
 
 func (c *Client) shellRequest(action string, epr *EndpointReference) *request {
 	req := c.newRequest(action)
+	// Use the returned shell address for WS-Addressing (MS-PSRP 3.1.5.3.2).
+	// The HTTP destination stays pinned to the configured endpoint.
+	if epr.Address != "" && epr.Address != AddressAnonymous {
+		req.WithTo(epr.Address)
+	}
 	req.WithResourceURI(epr.ResourceURI)
 	if action != ActionDelete {
 		req.WithShellNamespace()

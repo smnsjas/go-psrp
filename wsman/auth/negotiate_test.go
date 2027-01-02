@@ -18,6 +18,8 @@ import (
 const (
 	testNegotiateScheme     = "Negotiate"
 	testNegotiateToken      = testNegotiateScheme + " dG9rZW4="
+	testKerberosScheme      = "Kerberos"
+	testKerberosToken       = testKerberosScheme + " dG9rZW4="
 	testChallengeHeader     = "Www-Authenticate"
 	testAuthorizationHeader = "Authorization"
 	testContentTypeHeader   = "Content-Type"
@@ -99,6 +101,63 @@ func (m *MockRoundTripper) CloseIdleConnections() {
 	m.IdleCloses++
 }
 
+type kerberosTestProvider struct{ *MockSecurityProvider }
+
+func (*kerberosTestProvider) authScheme() string { return testKerberosScheme }
+
+func TestKerberosChallengeContinuation(t *testing.T) {
+	const soap = "<request>é</request>"
+	provider := &kerberosTestProvider{&MockSecurityProvider{}}
+	probes := []struct {
+		auth, challenge string
+		status          int
+	}{
+		{"", testKerberosScheme, http.StatusUnauthorized},
+		{testKerberosToken, testKerberosToken, http.StatusUnauthorized},
+		{testKerberosToken, testKerberosToken, http.StatusOK},
+	}
+	var calls int
+	base := &MockRoundTripper{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		defer func() { _ = req.Body.Close() }()
+		calls++
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		auth := req.Header.Get(testAuthorizationHeader)
+		if calls <= len(probes) {
+			probe := probes[calls-1]
+			if auth != probe.auth || len(body) != 0 {
+				t.Fatalf("wrong authorization or nonempty body on probe %d", calls)
+			}
+			return &http.Response{
+				StatusCode: probe.status,
+				Header:     http.Header{testChallengeHeader: {probe.challenge}},
+				Body:       http.NoBody,
+			}, nil
+		}
+		want, ct := wrapWinRMMultipart([]byte(testProtectedRequest), len(soap), winrmKerberosProtocol)
+		if auth != "" || req.Header.Get(testContentTypeHeader) != ct || req.ContentLength != int64(len(want)) || string(body) != string(want) {
+			t.Fatal("expected a fixed-length Kerberos-protected SOAP request after authentication")
+		}
+		wire, ct := wrapWinRMMultipart([]byte("<reply/>"), 8, winrmKerberosProtocol)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{testContentTypeHeader: {ct}},
+			Body:       io.NopCloser(strings.NewReader(string(wire))),
+		}, nil
+	}}
+	req, _ := http.NewRequest(http.MethodPost, "http://example.test", strings.NewReader(soap))
+	resp, err := NewNegotiateAuth(provider).Transport(base).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if calls != 4 || provider.Steps != 2 || provider.Wraps != 1 || provider.Unwraps != 1 {
+		t.Fatalf("got %d calls with provider %+v", calls, provider.MockSecurityProvider)
+	}
+}
+
 func TestNegotiateRoundTripHandshakeAndProtection(t *testing.T) {
 	finalErr := errors.New("invalid final token")
 	for _, test := range []struct {
@@ -154,6 +213,9 @@ func negotiateHandshakeReply(t *testing.T, req *http.Request, requests int, fina
 		t.Fatal(err)
 	}
 	auth := req.Header.Get(testAuthorizationHeader)
+	if req.ContentLength != int64(len(body)) {
+		t.Fatalf("request %d content length = %d, want %d", requests, req.ContentLength, len(body))
+	}
 	switch requests {
 	case 1:
 		if len(body) != 0 || auth != "" {
@@ -174,6 +236,9 @@ func negotiateHandshakeReply(t *testing.T, req *http.Request, requests int, fina
 			Body:       http.NoBody,
 		}, nil
 	case 3:
+		if auth != "" {
+			t.Fatal("unexpected authorization after authentication completed")
+		}
 		if !strings.Contains(string(body), testProtectedRequest) || strings.Contains(string(body), testSOAPRequest) {
 			t.Fatalf("expected a sealed request, got %q", body)
 		}

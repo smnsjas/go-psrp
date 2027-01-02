@@ -49,7 +49,13 @@ func (sr *StreamResult) Wait() error {
 	return err
 }
 
-// Cancel cancels the pipeline execution.
+// Stop asks the remote host to stop a running pipeline and waits for its
+// acknowledgment. Call Wait to finish local cleanup.
+func (sr *StreamResult) Stop(ctx context.Context) error {
+	return sr.pipeline.Stop(ctx)
+}
+
+// Cancel cancels local execution without waiting for a remote acknowledgment.
 func (sr *StreamResult) Cancel() {
 	sr.pipeline.Cancel()
 }

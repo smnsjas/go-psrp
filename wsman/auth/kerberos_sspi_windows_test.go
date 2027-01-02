@@ -10,12 +10,27 @@ import (
 	"testing"
 )
 
+func TestSSPIMessageFraming(t *testing.T) {
+	token := bytes.Repeat([]byte{0x42}, 258)
+	for _, padding := range []string{"", "\x02\x02"} {
+		got, err := marshalSSPIMessage(token, []byte("sealed"), []byte(padding))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 258 bytes of SSPI token, excluding ciphertext and any padding.
+		want := "\x02\x01\x00\x00" + string(token) + "sealed" + padding
+		if string(got) != want {
+			t.Errorf("unexpected SSPI frame with %d padding bytes", len(padding))
+		}
+	}
+}
+
 func TestWindowsKerberosAndNegotiateUseSeparateSchemes(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		negotiate bool
 	}{
-		{name: "Kerberos"},
+		{name: testKerberosScheme},
 		{name: "Negotiate", negotiate: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {

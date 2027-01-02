@@ -212,7 +212,7 @@ func captureCLIStderr(t *testing.T, run func()) string {
 func TestCountInputRequestsIncludesSplitBatchAndEnd(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
-		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><SendResponse/></s:Body></s:Envelope>`)
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><SendResponse xmlns="`+wsman.NsShell+`"/></s:Body></s:Envelope>`)
 	}))
 	defer server.Close()
 	wc := wsman.NewClient(server.URL, transport.NewHTTPTransport(transport.WithProxy("direct")))
