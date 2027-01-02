@@ -119,6 +119,12 @@ func (c *Client) runTransferRanges(ctx context.Context, size int64, opt FileTran
 			cancel()
 		})
 	}
+	var connectGate chan struct{}
+	if c.IsHvSocket() {
+		// The broker and the spawned process use shared service addresses.
+		// Finish one handshake before starting the next. File I/O stays parallel.
+		connectGate = make(chan struct{}, 1)
+	}
 	base, extra := chunks/workers, chunks%workers
 	for worker := int64(0); worker < workers; worker++ {
 		first := worker*base + min(worker, extra)
@@ -128,14 +134,7 @@ func (c *Client) runTransferRanges(ctx context.Context, size int64, opt FileTran
 			end = next * chunkSize
 		}
 		group.Go(func() {
-			if c.IsHvSocket() && worker > 0 {
-				// Stagger HvSocket authentication while remaining responsive to cancellation.
-				if err := waitTransferDelay(groupCtx, 500*time.Millisecond); err != nil {
-					recordError(err)
-					return
-				}
-			}
-			if err := c.runTransferWorker(groupCtx, opt, offset, end-offset, run); err != nil {
+			if err := c.runTransferWorker(groupCtx, opt, offset, end-offset, run, connectGate); err != nil {
 				recordError(fmt.Errorf("transfer worker %d: %w", worker, err))
 			}
 		})
@@ -147,7 +146,7 @@ func (c *Client) runTransferRanges(ctx context.Context, size int64, opt FileTran
 	return ctx.Err()
 }
 
-func (c *Client) runTransferWorker(ctx context.Context, opt FileTransferOptions, offset, length int64, run transferRangeFunc) error {
+func (c *Client) runTransferWorker(ctx context.Context, opt FileTransferOptions, offset, length int64, run transferRangeFunc, connectGate chan struct{}) error {
 	worker, err := c.CreateWorker()
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)
@@ -159,9 +158,19 @@ func (c *Client) runTransferWorker(ctx context.Context, opt FileTransferOptions,
 			c.logWarn("could not close file transfer worker (%T)", err)
 		}
 	}()
+	if connectGate != nil {
+		select {
+		case connectGate <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	connectCtx, cancel := context.WithTimeout(ctx, opt.ChunkTimeout)
 	err = worker.Connect(connectCtx)
 	cancel()
+	if connectGate != nil {
+		<-connectGate
+	}
 	if err != nil {
 		return fmt.Errorf("connect client: %w", err)
 	}
