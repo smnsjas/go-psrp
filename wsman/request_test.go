@@ -5,12 +5,14 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
@@ -41,7 +43,7 @@ func TestRequestHeaderDefaults(t *testing.T) {
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			h := c.newRequest(tc.action).Header
-			if h.MaxEnvelopeSize == nil || h.MaxEnvelopeSize.Value != 512000 || h.MaxEnvelopeSize.MustUnderstand != "true" {
+			if h.MaxEnvelopeSize == nil || h.MaxEnvelopeSize.Value != 512000 || h.MaxEnvelopeSize.MustUnderstand != xmlTrue {
 				t.Fatalf("MaxEnvelopeSize = %+v", h.MaxEnvelopeSize)
 			}
 			if h.Action.Value != tc.action || h.OperationTimeout != tc.timeout {
@@ -78,6 +80,102 @@ func TestRequestOverrides(t *testing.T) {
 		if h.OperationTimeout != want {
 			t.Errorf("%s timeout = %s, want %s", action, h.OperationTimeout, want)
 		}
+	}
+}
+
+func shellSOAPBody(t *testing.T, req *http.Request) []byte {
+	t.Helper()
+	defer func() { _ = req.Body.Close() }()
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Header.Get("Content-Type") != "application/soap+xml;charset=UTF-8" ||
+		req.ContentLength != int64(len(body)) || len(req.TransferEncoding) != 0 {
+		t.Fatal("expected a fixed-length UTF-8 SOAP request")
+	}
+	return body
+}
+
+func TestShellWireHeaders(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	opts := RequestOptions{Locale: "es-MX", DataLocale: "de-DE"}
+	c, err := NewClientWithOptions("https://example.test/wsman", tr, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[uuid.UUID]bool)
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		body := shellSOAPBody(t, req)
+		type localeHeader struct {
+			Lang           string `xml:"http://www.w3.org/XML/1998/namespace lang,attr"`
+			MustUnderstand bool   `xml:"http://www.w3.org/2003/05/soap-envelope mustUnderstand,attr"`
+		}
+		var wire struct {
+			MessageID  string       `xml:"Header>MessageID"`
+			SessionID  string       `xml:"Header>SessionId"`
+			Locale     localeHeader `xml:"Header>Locale"`
+			DataLocale localeHeader `xml:"Header>DataLocale"`
+			MaxSize    int          `xml:"Header>MaxEnvelopeSize"`
+			Value      string       `xml:"Body>Value"`
+		}
+		if err := xml.Unmarshal(body, &wire); err != nil {
+			return nil, err
+		}
+		id, err := uuid.Parse(strings.TrimPrefix(wire.MessageID, "uuid:"))
+		if err != nil || !strings.HasPrefix(wire.MessageID, "uuid:") || seen[id] {
+			t.Fatalf("invalid or repeated message ID %q", wire.MessageID)
+		}
+		seen[id] = true
+		if wire.SessionID != c.SessionID() || wire.MaxSize != 500*1024 ||
+			wire.Locale.Lang != opts.Locale || wire.DataLocale.Lang != opts.DataLocale ||
+			wire.DataLocale.MustUnderstand || wire.Value != "é東京" {
+			t.Fatalf("incorrect shell request: %+v", wire)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}}
+	actions := []string{ActionCreate, ActionCommand, ActionSend, ActionReceive, ActionSignal,
+		ActionDisconnect, ActionReconnect, ActionConnect, ActionDelete}
+	for _, action := range actions {
+		req := c.newRequest(action)
+		req.WithBody([]byte(`<Value>é東京</Value>`))
+		if err := c.sendEnvelope(t.Context(), req); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+	}
+	if len(seen) != len(actions) {
+		t.Fatalf("got %d requests, want %d", len(seen), len(actions))
+	}
+}
+
+func TestReceiveKeepaliveAndUnknownState(t *testing.T) {
+	const state = "urn:example:FutureState"
+	const response = `<Envelope xmlns="` + NsSoap + `"><Body><ReceiveResponse xmlns="` + NsShell + `">
+		<CommandState CommandId="cmd" State="` + state + `"><ExitCode>0</ExitCode></CommandState>
+		</ReceiveResponse></Body></Envelope>`
+	tr := transport.NewHTTPTransport()
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		defer func() { _ = req.Body.Close() }()
+		var wire struct {
+			Options []Option `xml:"Header>OptionSet>Option"`
+		}
+		if err := xml.NewDecoder(req.Body).Decode(&wire); err != nil {
+			return nil, err
+		}
+		want := Option{Name: "WSMAN_CMDSHELL_OPTION_KEEPALIVE", Value: "true"}
+		if len(wire.Options) != 1 || wire.Options[0] != want {
+			t.Fatalf("Receive options = %+v", wire.Options)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+	}}
+	c := NewClient("https://example.test/wsman", tr)
+	result, err := c.Receive(t.Context(), dummyEPR(), "cmd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only an explicit Done state can publish a final exit status.
+	if _, known := result.ExitStatus(); result.CommandState != state || result.Completed() || known {
+		t.Fatalf("unexpected handling of unknown state: %+v", result)
 	}
 }
 
@@ -128,6 +226,60 @@ func TestInvalidRequestOptions(t *testing.T) {
 	}
 }
 
+func TestOperationTimerLimit(t *testing.T) {
+	const limit = math.MaxUint32*time.Millisecond - 5*time.Second
+	for _, d := range []time.Duration{limit, limit + time.Nanosecond} {
+		for name, err := range map[string]error{
+			"operation": (RequestOptions{OperationTimeout: d}).Validate(),
+			"receive":   (RequestOptions{ReceiveTimeout: d}).Validate(),
+			"pull":      (PullOptions{OperationTimeout: d}).Validate(),
+		} {
+			if (err != nil) != (d > limit) {
+				t.Errorf("%s timeout %s validation error = %v", name, d, err)
+			}
+		}
+	}
+}
+
+func TestShellLifecycleTargets(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	epr := dummyEPR()
+	epr.ResourceURI = "http://schemas.microsoft.com/powershell/Other"
+	for _, tc := range []struct {
+		action string
+		send   func(context.Context, *EndpointReference) error
+	}{
+		{ActionDisconnect, c.Disconnect},
+		{ActionDelete, c.Delete},
+	} {
+		sent := false
+		tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			sent = true
+			defer func() { _ = req.Body.Close() }()
+			var wire struct {
+				Action   string   `xml:"Header>Action"`
+				To       string   `xml:"Header>To"`
+				Resource string   `xml:"Header>ResourceURI"`
+				Selector Selector `xml:"Header>SelectorSet>Selector"`
+			}
+			if err := xml.NewDecoder(req.Body).Decode(&wire); err != nil {
+				return nil, err
+			}
+			if wire.Action != tc.action || wire.To != epr.Address || wire.Resource != epr.ResourceURI || wire.Selector != epr.Selectors[0] {
+				t.Errorf("unexpected shell target for %s: %+v", tc.action, wire)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}}
+		if err := tc.send(t.Context(), epr); err != nil {
+			t.Fatal(err)
+		}
+		if !sent {
+			t.Errorf("missing %s request", tc.action)
+		}
+	}
+}
+
 func TestReconnectResourceURI(t *testing.T) {
 	const custom = "http://schemas.microsoft.com/powershell/Custom.Endpoint"
 	tr := transport.NewHTTPTransport()
@@ -137,16 +289,19 @@ func TestReconnectResourceURI(t *testing.T) {
 	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
 		defer func() { _ = req.Body.Close() }()
 		var wire struct {
-			Action    string    `xml:"Header>Action"`
-			Resource  string    `xml:"Header>ResourceURI"`
-			Selector  Selector  `xml:"Header>SelectorSet>Selector"`
-			Reconnect *struct{} `xml:"Body>Reconnect"`
+			Action   string   `xml:"Header>Action"`
+			Resource string   `xml:"Header>ResourceURI"`
+			Selector Selector `xml:"Header>SelectorSet>Selector"`
+			Body     *Body    `xml:"http://www.w3.org/2003/05/soap-envelope Body"`
 		}
 		if err := xml.NewDecoder(req.Body).Decode(&wire); err != nil {
 			return nil, err
 		}
-		if wire.Action != ActionReconnect || wire.Resource != wantResource || wire.Reconnect == nil || wire.Selector != selector {
+		if wire.Action != ActionReconnect || wire.Resource != wantResource || wire.Selector != selector {
 			t.Fatalf("unexpected reconnect request: %+v", wire)
+		}
+		if wire.Body == nil || len(wire.Body.Content) != 0 {
+			t.Fatal("expected an empty SOAP body for shell Reconnect")
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	}}

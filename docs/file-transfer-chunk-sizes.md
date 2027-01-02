@@ -7,6 +7,8 @@ Start with the defaults. The client validates chunk size and concurrency before 
 | WSMan over HTTPS or HTTP | 262144 bytes (256 KiB) | 4 | 1 | 1–16 |
 | PowerShell Direct over HvSocket | 1048576 bytes (1 MiB) | 2 | 1 | 1–2 |
 
+With two PowerShell Direct workers, each transfer opens its worker sessions one at a time. The first worker can transfer data while the second connects. A single worker reuses the original session and avoids the extra connection cost.
+
 In the CLI, omit `-chunk-size` and `-concurrency` or set them to zero to select the defaults. Specify a positive integer in bytes for a custom chunk size. In Go, omit `client.WithChunkSize` and `client.WithMaxConcurrency` to use defaults. Passing zero to either Go option returns a validation error.
 
 ## Examples in PowerShell

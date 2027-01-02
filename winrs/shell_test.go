@@ -16,6 +16,26 @@ const (
 	mockOutput    = "test output\n"
 )
 
+type argumentTransport struct {
+	*wsman.Client
+	line string
+}
+
+func (m *argumentTransport) Command(_ context.Context, _ *wsman.EndpointReference, _ string, args string) (string, error) {
+	m.line = args
+	return mockCommandID, nil
+}
+
+func TestStartCommandArgs(t *testing.T) {
+	// Embedding Client must not bypass a custom transport's Command override.
+	wire := new(argumentTransport)
+	shell := &Shell{transport: wire}
+	id, err := shell.startCommand(t.Context(), "cmd.exe", []string{"/c", "echo two words"})
+	if err != nil || id != mockCommandID || wire.line != "/c echo two words" {
+		t.Fatalf("id = %q, args = %q, error = %v", id, wire.line, err)
+	}
+}
+
 // mockTransport implements Transport for testing.
 type mockTransport struct {
 	createFn  func(ctx context.Context, options map[string]string, xml string) (*wsman.EndpointReference, error)

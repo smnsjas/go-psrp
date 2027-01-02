@@ -109,10 +109,11 @@ func (p *SSPIProvider) Wrap(data []byte) ([]byte, error) {
 		return nil, sspiCallError("EncryptMessage", ret)
 	}
 
-	token := buffers[0].Bytes()
-	ciphertext := buffers[1].Bytes()
-	padding := buffers[2].Bytes()
+	return marshalSSPIMessage(buffers[0].Bytes(), buffers[1].Bytes(), buffers[2].Bytes())
+}
 
+// MS-WSMV 2.2.9.1.1.2.2 prefixes the protected message with the token size alone.
+func marshalSSPIMessage(token, ciphertext, padding []byte) ([]byte, error) {
 	signatureLen := len(token)
 	if uint64(signatureLen) > uint64(^uint32(0)) {
 		return nil, fmt.Errorf("signature length overflow: %d", signatureLen)
@@ -120,9 +121,7 @@ func (p *SSPIProvider) Wrap(data []byte) ([]byte, error) {
 
 	totalLen := 4 + signatureLen + len(ciphertext) + len(padding)
 	output := make([]byte, 0, totalLen)
-	var sigLenBytes [4]byte
-	binary.LittleEndian.PutUint32(sigLenBytes[:], uint32(signatureLen))
-	output = append(output, sigLenBytes[:]...)
+	output = binary.LittleEndian.AppendUint32(output, uint32(signatureLen))
 	output = append(output, token...)
 	output = append(output, ciphertext...)
 	output = append(output, padding...)

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -417,4 +418,52 @@ func TestParallelTransferWorkersJoin(t *testing.T) {
 	if len(want) != 0 {
 		t.Fatalf("missing ranges %v", want)
 	}
+}
+
+func TestDirectTransferWorkerHandshakes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Transport, cfg.VMID = TransportHvSocket, uuid.NewString()
+		cfg.Username, cfg.Password = testUsername, t.Name()
+		c, err := New("", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close(t.Context()) }()
+
+		var connecting atomic.Int32
+		c.backendFactory = func() (powershell.RunspaceBackend, error) {
+			return &MockBackend{
+				ConnectFunc: func(context.Context) error {
+					if connecting.Add(1) != 1 {
+						t.Error("overlapping PowerShell Direct handshakes")
+					}
+					time.Sleep(time.Second) // Virtual time, longer than the former stagger.
+					connecting.Add(-1)
+					return nil
+				},
+				InitFunc: func(_ context.Context, pool *runspace.Pool) error {
+					pool.ResumeOpened()
+					return nil
+				},
+			}, nil
+		}
+		// The two data ranges must still be able to run at the same time.
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		both := make(chan struct{})
+		opt := FileTransferOptions{ChunkSize: 4, MaxConcurrency: 2, ChunkTimeout: 2 * time.Second}
+		err = c.runTransferRanges(ctx, 8, opt, func(ctx context.Context, _ *Client, _, _ int64) error {
+			select {
+			case both <- struct{}{}:
+			case <-both:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 }

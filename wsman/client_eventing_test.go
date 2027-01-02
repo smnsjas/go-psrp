@@ -3,7 +3,9 @@ package wsman
 import (
 	"context"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -32,6 +34,9 @@ func TestClient_Subscribe(t *testing.T) {
 			}
 			if !strings.Contains(bodyStr, "SELECT * FROM Win32_Process") {
 				t.Errorf("Expected filter query")
+			}
+			if strings.Contains(bodyStr, "WSMAN_CMDSHELL_OPTION_KEEPALIVE") {
+				t.Error("unexpected shell Receive option on Subscribe")
 			}
 
 			// Return Success Response
@@ -137,6 +142,15 @@ func TestPullRejectsInvalidLimitsBeforeSending(t *testing.T) {
 	c := NewClient("", nil)
 	if _, err := c.PullWithOptions(t.Context(), "", "", PullOptions{MaxElements: -1}); err == nil {
 		t.Fatal("accepted negative max elements")
+	}
+	if strconv.IntSize > 32 {
+		limit := uint32(math.MaxUint32)
+		if err := (PullOptions{MaxElements: int(limit)}).Validate(); err != nil {
+			t.Fatalf("rejected maximum batch size: %v", err)
+		}
+		if _, err := c.PullWithOptions(t.Context(), "", "", PullOptions{MaxElements: int(limit) + 1}); err == nil {
+			t.Fatal("accepted batch size above the unsigned 32-bit limit")
+		}
 	}
 }
 

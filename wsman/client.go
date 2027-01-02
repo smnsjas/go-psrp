@@ -221,13 +221,29 @@ func (c *Client) create(ctx context.Context, resourceURI string, options map[str
 // For PSRP, pass the pipeline GUID and its first base64-encoded fragment.
 // For WinRS, pass the executable and command-line arguments.
 func (c *Client) Command(ctx context.Context, epr *EndpointReference, commandID, arguments string) (string, error) {
+	if arguments == "" {
+		return c.command(ctx, epr, commandID, nil)
+	}
+	return c.command(ctx, epr, commandID, []string{arguments})
+}
+
+// CommandArgs starts a WinRS command with one Arguments element per argument
+// (MS-WSMV 2.2.4.7). Shell quoting remains the caller's responsibility.
+func (c *Client) CommandArgs(ctx context.Context, epr *EndpointReference, executable string, args ...string) (string, error) {
+	if epr.ResourceURI != ResourceURIWinRS {
+		return "", errors.New("CommandArgs requires a WinRS shell")
+	}
+	return c.command(ctx, epr, executable, args)
+}
+
+func (c *Client) command(ctx context.Context, epr *EndpointReference, commandID string, arguments []string) (string, error) {
 	env := c.shellRequest(ActionCommand, epr)
 
 	payload := struct {
 		XMLName   xml.Name `xml:"rsp:CommandLine"`
 		CommandID string   `xml:"CommandId,attr,omitempty"`
 		Command   string   `xml:"rsp:Command"`
-		Arguments string   `xml:"rsp:Arguments,omitempty"`
+		Arguments []string `xml:"rsp:Arguments"`
 	}{CommandID: commandID, Arguments: arguments}
 	if epr.ResourceURI == ResourceURIWinRS {
 		payload.CommandID = strings.ToUpper(uuid.New().String())
@@ -345,7 +361,7 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	}
 	body = append(body, "\n</rsp:Send>"...)
 	env.WithBody(body)
-	if err := c.sendEnvelope(ctx, env); err != nil {
+	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "SendResponse"}, &struct{}{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	return nil
@@ -366,7 +382,7 @@ func (c *Client) Receive(ctx context.Context, epr *EndpointReference, commandID 
 
 func (c *Client) receive(ctx context.Context, epr *EndpointReference, commandID string) (*ReceiveResult, error) {
 	env := c.shellRequest(ActionReceive, epr)
-	env.WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
+	env.WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", xmlTrue)
 
 	streamNames := shellStreamStdout
 	if epr.ResourceURI == ResourceURIWinRS {
@@ -396,6 +412,15 @@ func (c *Client) receive(ctx context.Context, epr *EndpointReference, commandID 
 		return nil, fmt.Errorf("receive: %w", err)
 	}
 
+	// MS-PSRP 3.1.5.3.8 discards the entire response, including command
+	// state, if any stream is not stdout. WinRS also carries stderr.
+	if streamNames == shellStreamStdout {
+		for _, stream := range resp.Streams {
+			if stream.Name != shellStreamStdout {
+				return nil, errors.New("receive: unexpected PowerShell stream")
+			}
+		}
+	}
 	return resp.result(commandID)
 }
 
@@ -492,15 +517,19 @@ func appendXMLBase64(dst, src []byte) ([]byte, error) {
 	return base64.StdEncoding.AppendDecode(data[:len(dst)], src)
 }
 
-// Signal sends a signal to a command.
+// Signal targets a command, or the shell itself when commandID is empty.
 func (c *Client) Signal(ctx context.Context, epr *EndpointReference, commandID, code string) error {
 	env := c.shellRequest(ActionSignal, epr)
-
-	env.WithBody([]byte(`<rsp:Signal xmlns:rsp="` + NsShell + `" CommandId="` + xmlText(commandID) + `">
+	// MS-PSRP 3.1.5.3.9 requires the attribute to be absent for a pool.
+	target := ""
+	if commandID != "" {
+		target = ` CommandId="` + xmlText(commandID) + `"`
+	}
+	env.WithBody([]byte(`<rsp:Signal xmlns:rsp="` + NsShell + `"` + target + `>
   <rsp:Code>` + xmlText(code) + `</rsp:Code>
 </rsp:Signal>`))
 
-	err := c.sendEnvelope(ctx, env)
+	err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "SignalResponse"}, &struct{}{})
 	if err != nil {
 		return fmt.Errorf("signal: %w", err)
 	}
@@ -536,9 +565,7 @@ func (c *Client) receiveEnvelope(ctx context.Context, req *request, expected xml
 
 	// MS-WSMV 3.2.4.1 adds NetworkDelayms to each operation's server budget.
 	// An earlier caller deadline or HTTP timeout still wins.
-	const networkDelay = 5 * time.Second
-	budget := min(req.timeout, math.MaxInt64-networkDelay) + networkDelay
-	ctx, cancel := context.WithTimeout(ctx, budget)
+	ctx, cancel := context.WithTimeout(ctx, req.timeout+networkDelay)
 	defer cancel()
 	respBody, status, postErr := c.transport.PostWithStatus(ctx, c.endpoint, body)
 	if status == http.StatusNoContent && req.Header.Action.Value == ActionReceive && postErr == nil && len(respBody) == 0 {
@@ -652,7 +679,6 @@ func (c *Client) ReconnectWithResourceURI(ctx context.Context, shellID, resource
 	}
 	env := c.newRequest(ActionReconnect)
 	env.WithResourceURI(resourceURI).WithShellNamespace().WithSelector("ShellId", shellID)
-	env.WithBody([]byte(`<rsp:Reconnect/>`))
 	if err := c.sendEnvelope(ctx, env); err != nil {
 		return fmt.Errorf("reconnect: %w", err)
 	}
@@ -746,7 +772,7 @@ func (c *Client) SubscribeWithExpiry(ctx context.Context, resourceURI, filter st
 		return nil, errors.New("subscription expiry must be positive")
 	}
 	env := c.newRequest(ActionSubscribe)
-	env.WithResourceURI(resourceURI).WithOption("WSMAN_CMDSHELL_OPTION_KEEPALIVE", "True")
+	env.WithResourceURI(resourceURI)
 
 	// Subscribe Body
 	body := Subscribe{
@@ -851,6 +877,12 @@ type PullOptions struct {
 func (o PullOptions) Validate() error {
 	if o.MaxElements < 0 || o.MaxTime < 0 || o.OperationTimeout < 0 {
 		return errors.New("WSMan Pull limits must be nonnegative")
+	}
+	if uint64(o.MaxElements) > math.MaxUint32 {
+		return errors.New("WSMan Pull element count exceeds the protocol limit")
+	}
+	if o.OperationTimeout > maxOperationTimeout {
+		return errors.New("WSMan Pull timeout exceeds the client timer limit")
 	}
 	return nil
 }

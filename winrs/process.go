@@ -27,7 +27,7 @@ type Process struct {
 
 // Run executes a command and waits for completion.
 // The executable is the command to run (e.g., "dir", "ping").
-// Args are passed as space-separated arguments.
+// WinRS receives each argument separately. The caller supplies shell quoting.
 func (s *Shell) Run(ctx context.Context, executable string, args ...string) (*Process, error) {
 	proc, err := s.Start(ctx, executable, args...)
 	if err != nil {
@@ -52,7 +52,7 @@ func (s *Shell) Start(ctx context.Context, executable string, args ...string) (*
 		return nil, ErrInvalidExecutable
 	}
 
-	returnedID, err := s.transport.Command(ctx, s.epr, executable, strings.Join(args, " "))
+	returnedID, err := s.startCommand(ctx, executable, args)
 	if err != nil {
 		return nil, fmt.Errorf("winrs: start command: %w", err)
 	}
@@ -61,6 +61,14 @@ func (s *Shell) Start(ctx context.Context, executable string, args ...string) (*
 		return nil, errors.New("winrs: command response is missing a valid command ID")
 	}
 	return &Process{shell: s, commandID: returnedID, receiveSlot: make(chan struct{}, 1)}, nil
+}
+
+func (s *Shell) startCommand(ctx context.Context, executable string, args []string) (string, error) {
+	// A wrapper embedding Client may override Command. Always honor it.
+	if transport, ok := s.transport.(*wsman.Client); ok {
+		return transport.CommandArgs(ctx, s.epr, executable, args...)
+	}
+	return s.transport.Command(ctx, s.epr, executable, strings.Join(args, " "))
 }
 
 // Wait drains output and releases the completed command. Captured output

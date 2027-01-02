@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -43,8 +44,8 @@ func wireHandshake(t *testing.T, pool uuid.UUID) string {
 }
 
 const (
-	wsmanSendReply          = "<SendResponse/>"
-	wsmanSignalReply        = "<SignalResponse/>"
+	wsmanSendReply          = `<SendResponse xmlns="` + wsman.NsShell + `"/>`
+	wsmanSignalReply        = `<SignalResponse xmlns="` + wsman.NsShell + `"/>`
 	wsmanDeleteReply        = "<DeleteResponse/>"
 	wsmanDisconnectReply    = "<DisconnectResponse/>"
 	asyncResourceURI        = "http://schemas.microsoft.com/powershell/CustomEndpoint"
@@ -123,15 +124,90 @@ func (f *asyncWSManFixture) handle(ctx context.Context, body string) (string, er
 	}
 }
 
-func (f *asyncWSManFixture) connect(body string) string {
-	if !strings.Contains(body, "ProtocolVersion") || !strings.Contains(body, "MustComply") {
-		f.t.Error("missing protocol version option")
+// Inspect the actual WSMan envelope and its embedded PSRP messages.
+func checkHandshake(t *testing.T, body string, create bool) string {
+	t.Helper()
+	var req struct {
+		Option struct {
+			Name     string `xml:"Name,attr"`
+			Required bool   `xml:"MustComply,attr"`
+			Value    string `xml:",chardata"`
+		} `xml:"Header>OptionSet>Option"`
+		Shell struct {
+			ID     string `xml:"ShellId,attr"`
+			Input  string `xml:"InputStreams"`
+			Output string `xml:"OutputStreams"`
+			Data   string `xml:"creationXml"`
+		} `xml:"Body>Shell"`
+		Connect string `xml:"Body>Connect>connectXml"`
 	}
+	if err := xml.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	name, version, data := "ProtocolVersion", "2.2", req.Connect
+	second := messages.MessageTypeConnectRunspacePool
+	if create {
+		name, version, data = "protocolversion", "2.3", req.Shell.Data
+		second = messages.MessageTypeInitRunspacePool
+		if err := uuid.Validate(req.Shell.ID); err != nil || req.Shell.Input != "stdin pr" || req.Shell.Output != "stdout" {
+			t.Error("invalid PowerShell shell identity or streams")
+		}
+	}
+	if !req.Option.Required || req.Option.Name != name || req.Option.Value != version {
+		t.Errorf("unexpected handshake option %+v", req.Option)
+	}
+	checkHandshakeMessages(t, data, second)
+	return req.Shell.ID
+}
+
+func checkHandshakeMessages(t *testing.T, data string, second messages.MessageType) {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := bytes.NewReader(raw)
+	for _, want := range []messages.MessageType{messages.MessageTypeSessionCapability, second} {
+		part, err := fragments.Read(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := messages.Decode(part.Data)
+		part.Release()
+		if err != nil || msg.Type != want || msg.Destination != 2 {
+			t.Fatalf("expected server message %#x, decode error %v", want, err)
+		}
+	}
+	if reader.Len() != 0 {
+		t.Error("unexpected additional handshake data")
+	}
+}
+
+func TestWSManCreateHandshake(t *testing.T) {
+	var ids []string
+	c := fixtureWSMan(t, func(_ context.Context, body string) (string, error) {
+		ids = append(ids, checkHandshake(t, body, true))
+		return "", errors.New("end fixture after Create")
+	})
+	for range 2 {
+		wire := powershell.NewWSManTransport(c.wsman, nil, "")
+		backend := powershell.NewWSManBackend(c.wsman, wire)
+		if err := backend.Init(t.Context(), runspace.New(wire, uuid.New())); err == nil {
+			t.Fatal("expected Create failure")
+		}
+	}
+	if len(ids) != 2 || ids[0] == ids[1] {
+		t.Fatalf("expected two different shell IDs, got %v", ids)
+	}
+}
+
+func (f *asyncWSManFixture) connect(body string) string {
 	if strings.Contains(body, `CommandId="`+asyncServerCommand+`"`) {
 		f.attachments.Add(1)
 		return fmt.Sprintf(`<ConnectResponse xmlns="%s"/>`, wsman.NsShell)
 	}
 	f.connects.Add(1)
+	checkHandshake(f.t, body, false)
 	return wireConnectReply(f.t, f.poolID)
 }
 
@@ -598,6 +674,45 @@ func (f *streamWSManFixture) sendInputAndStop(ctx context.Context, c *Client, fo
 	}
 	if err := sr.Wait(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Wait: %v", err)
+	}
+}
+
+func TestStreamWSManStop(t *testing.T) {
+	f := &streamWSManFixture{t: t, poolID: uuid.New(), started: make(chan struct{})}
+	var signals []string
+	c := fixtureWSMan(t, func(ctx context.Context, body string) (string, error) {
+		if strings.Contains(body, wsman.ActionSignal) {
+			signals = append(signals, body)
+		}
+		return f.handle(ctx, body)
+	})
+	state := &SessionState{PoolID: f.poolID.String(), ShellID: uuid.NewString(), Endpoint: c.endpoint, ResourceURI: c.buildResourceURI(), Transport: TransportNameWSMan}
+	reconnectWithSetupContext(t, c, state)
+	defer func() { _ = c.CloseWithStrategy(t.Context(), CloseStrategyForce) }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sr, err := c.ExecuteStream(ctx, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-f.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := sr.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := sr.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if len(signals) != 2 {
+		t.Fatalf("got %d signals, want stop followed by release", len(signals))
+	}
+	for i, code := range []string{"powershell/signal/crtl_c", wsman.SignalTerminate} {
+		if !strings.Contains(signals[i], `CommandId="server-id"`) || !strings.Contains(signals[i], code) {
+			t.Errorf("signal %d did not target the server command with %q", i, code)
+		}
 	}
 }
 

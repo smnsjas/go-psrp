@@ -192,7 +192,7 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client, epr, cmd, err := t.sendTarget(id, stream)
+	client, epr, cmd, err := t.target(id, stream == promptStream)
 	if err != nil {
 		return err
 	}
@@ -207,13 +207,23 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, 
 	return nil
 }
 
-func (t *WSManTransport) sendTarget(id uuid.UUID, stream string) (PoolClient, *wsman.EndpointReference, string, error) {
+// SignalPipeline stops a running pipeline. Terminate is a separate cleanup
+// operation. The spelling "crtl" is intentional (MS-PSRP 3.1.5.3.9).
+func (t *WSManTransport) SignalPipeline(ctx context.Context, id uuid.UUID) error {
+	client, epr, cmd, err := t.target(id, false)
+	if err != nil {
+		return err
+	}
+	return client.Signal(ctx, epr, cmd, "powershell/signal/crtl_c")
+}
+
+func (t *WSManTransport) target(id uuid.UUID, allowPool bool) (PoolClient, *wsman.EndpointReference, string, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.client == nil || t.epr == nil {
 		return nil, nil, "", fmt.Errorf("transport not configured")
 	}
-	if id == uuid.Nil && stream == promptStream {
+	if id == uuid.Nil && allowPool {
 		return t.client, t.epr, "", nil
 	}
 	cmd, ok := t.pipelineIDs[id]

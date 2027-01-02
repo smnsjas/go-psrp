@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -141,7 +142,8 @@ func TestClient_Command(t *testing.T) {
 
 	client := NewClient(server.URL, transport.NewHTTPTransport())
 
-	commandID, err := client.Command(context.Background(), dummyEPR(), "", "")
+	epr := dummyEPR()
+	commandID, err := client.Command(context.Background(), epr, "", "")
 	if err != nil {
 		t.Fatalf("Command failed: %v", err)
 	}
@@ -152,6 +154,12 @@ func TestClient_Command(t *testing.T) {
 
 	if !strings.Contains(receivedBody, ActionCommand) {
 		t.Errorf("request missing Command action")
+	}
+	var request struct {
+		To string `xml:"Header>To"`
+	}
+	if err := xml.Unmarshal([]byte(receivedBody), &request); err != nil || request.To != epr.Address {
+		t.Errorf("Command To = %q, want shell address %q (decode error %v)", request.To, epr.Address, err)
 	}
 
 	if !strings.Contains(receivedBody, "test-shell-id") {
@@ -223,40 +231,67 @@ func TestClient_Receive(t *testing.T) {
 	}
 }
 
+func TestCommandAcknowledgments(t *testing.T) {
+	for _, body := range []string{"", "<Other/>", `<SignalResponse xmlns="urn:wrong"/>`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if body == "" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			_, _ = io.WriteString(w, `<Envelope xmlns="`+NsSoap+`"><Body>`+body+`</Body></Envelope>`)
+		}))
+		c := NewClient(server.URL, transport.NewHTTPTransport())
+		if err := c.Signal(t.Context(), dummyEPR(), "cmd", SignalTerminate); err == nil {
+			t.Errorf("Signal accepted %q", body)
+		}
+		if err := c.Send(t.Context(), dummyEPR(), "cmd", "stdin", []byte("input")); err == nil {
+			t.Errorf("Send accepted %q", body)
+		}
+		server.Close()
+	}
+}
+
 // TestClient_Signal verifies the Signal operation.
 func TestClient_Signal(t *testing.T) {
-	var receivedBody string
+	for _, tc := range []struct {
+		name, commandID, code string
+	}{
+		{"shell target", "", SignalCtrlC},
+		{"pipeline", "command&1", SignalTerminate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Action string `xml:"Header>Action"`
+					Signal struct {
+						CommandID *string `xml:"CommandId,attr"`
+						Code      string  `xml:"Code"`
+					} `xml:"Body>Signal"`
+				}
+				if err := xml.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+				}
+				if req.Action != ActionSignal || req.Signal.Code != tc.code {
+					t.Errorf("unexpected action or signal code: %q, %q", req.Action, req.Signal.Code)
+				}
+				id := req.Signal.CommandID
+				if tc.commandID == "" {
+					if id != nil {
+						t.Errorf("pool signal must omit CommandId, got %q", *id)
+					}
+				} else if id == nil || *id != tc.commandID {
+					t.Errorf("expected CommandId %q", tc.commandID)
+				}
+				w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
+				_, _ = io.WriteString(w, `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope"><Body><SignalResponse xmlns="`+NsShell+`"/></Body></Envelope>`)
+			}))
+			defer server.Close()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := make([]byte, r.ContentLength)
-		_, _ = r.Body.Read(body)
-		receivedBody = string(body)
-
-		response := `<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
-  <s:Body>
-    <rsp:SignalResponse xmlns:rsp="http://schemas.microsoft.com/wbem/wsman/1/windows/shell"/>
-  </s:Body>
-</s:Envelope>`
-		w.Header().Set("Content-Type", "application/soap+xml;charset=UTF-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(response))
-	}))
-	defer server.Close()
-
-	client := NewClient(server.URL, transport.NewHTTPTransport())
-
-	err := client.Signal(context.Background(), dummyEPR(), "command-id", SignalTerminate)
-	if err != nil {
-		t.Fatalf("Signal failed: %v", err)
-	}
-
-	if !strings.Contains(receivedBody, ActionSignal) {
-		t.Errorf("request missing Signal action")
-	}
-
-	if !strings.Contains(receivedBody, SignalTerminate) {
-		t.Errorf("request missing terminate signal code")
+			client := NewClient(server.URL, transport.NewHTTPTransport())
+			if err := client.Signal(t.Context(), dummyEPR(), tc.commandID, tc.code); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -352,6 +387,8 @@ func TestReceiveRejectsInvalidCommand(t *testing.T) {
 		{"empty exit", target, `<CommandState CommandId="expected" State="Done"><ExitCode/></CommandState>`},
 		{"duplicate exit", target, `<CommandState CommandId="expected" State="Done"><ExitCode>1</ExitCode><ExitCode>0</ExitCode></CommandState>`},
 		{"mixed", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><Stream Name="stderr" CommandId="other">Yg==</Stream>`},
+		{"PSRP stderr", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><Stream Name="stderr" CommandId="expected">Yg==</Stream><CommandState CommandId="expected" State="Done"/>`},
+		{"unknown stream", "", `<Stream Name="unknown"/>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -401,8 +438,8 @@ func TestReceiveReportsCorruptionAndPreservesOtherStreams(t *testing.T) {
 func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 	const envValue = "<name>&value"
 	const dir = `C:\A&B café`
-	const command = "echo café & echo test"
-	const args = `a "quoted" argument & more`
+	const command = "cmd.exe"
+	args := []string{"/c", `echo "café" & more`, ""}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Body struct {
@@ -412,8 +449,8 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 					Variable         string `xml:"Environment>Variable"`
 				} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Shell"`
 				CommandLine *struct {
-					Command   string `xml:"Command"`
-					Arguments string `xml:"Arguments"`
+					Command   string   `xml:"Command"`
+					Arguments []string `xml:"Arguments"`
 				} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell CommandLine"`
 			} `xml:"Body"`
 		}
@@ -429,7 +466,7 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 			}
 			reply = `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">shell</Selector></SelectorSet></ReferenceParameters></ResourceCreated>`
 		} else if cmd := request.Body.CommandLine; cmd != nil {
-			if cmd.Command != command || cmd.Arguments != args {
+			if cmd.Command != command || !slices.Equal(cmd.Arguments, args) {
 				t.Errorf("command settings = %+v", cmd)
 			}
 			reply = `<rsp:CommandResponse><rsp:CommandId>22222222-2222-2222-2222-222222222222</rsp:CommandId></rsp:CommandResponse>`
@@ -448,7 +485,7 @@ func TestWinRSShellEncodesSettingsAndCommand(t *testing.T) {
 	if epr.ResourceURI != ResourceURIWinRS {
 		t.Fatalf("ResourceURI = %s", epr.ResourceURI)
 	}
-	if _, err := client.Command(context.Background(), epr, command, args); err != nil {
+	if _, err := client.CommandArgs(t.Context(), epr, command, args...); err != nil {
 		t.Fatal(err)
 	}
 }
