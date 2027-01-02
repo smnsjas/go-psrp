@@ -124,9 +124,10 @@ adding transport layers, making it ready for production PowerShell remoting.
   - **WSMan/WinRM** - HTTP/HTTPS with SOAP (standard remote PowerShell)
   - **HVSocket** - PowerShell Direct to Hyper-V VMs (Windows only)
 - **Authentication**
-  - Basic and NTLM require verified HTTPS. NTLM supports channel binding.
+  - Basic and Digest default to verified HTTPS. NTLM requires verified HTTPS and supports channel binding.
+  - Certificate authentication uses mutual TLS. See [WinRM client policy](docs/SECURITY_GUIDE.md#winrm-client-policy).
   - Kerberos uses Windows SSPI or the cross-platform Go Kerberos library.
-  - HTTP requires mutually authenticated Kerberos and message protection.
+  - Kerberos protects SOAP messages on HTTP. Unencrypted HTTP is disabled by default.
 - **Full PSRP Support** - RunspacePools, Pipelines, Output streams
 - **Resilient** - Built-in keepalive support (transport-aware) and
   configurable idle timeouts
@@ -398,7 +399,7 @@ if err := c.Connect(ctx); err != nil {
 
 ### Using NTLM Authentication
 
-When using the low-level Basic or NTLM handlers, pass a standard
+When using the low-level Basic, Digest, certificate or NTLM handlers, pass a standard
 `*http.Transport` configured with certificate verification and the standard
 TLS dialer. Custom round trippers cannot establish these guarantees.
 
@@ -414,6 +415,14 @@ cfg.UseTLS = true
 cfg.Port = 5986
 cfg.EnableCBT = true // Enable Extended Protection (requires HTTPS)
 ```
+
+### WinRM authentication policy
+
+Set `cfg.WSManConfig` to apply the same local policy to commands, the pool
+receiver and transfer workers. Use `wsman.DefaultClientConfig()` for defaults.
+The [security guide](docs/SECURITY_GUIDE.md#winrm-client-policy) covers importing
+WinRM resources, trusted hosts and certificate authentication. The Go API also
+supports `client.AuthDigest` with a username and password.
 
 ### Using Kerberos Authentication (Cross-Platform)
 
@@ -743,7 +752,7 @@ paths are rejected. Detached command failures are reported during recovery.
 | `client` | High-level API: `New()`, `Connect()`, `Execute()`, `Close()` |
 | `powershell` | PSRP bridge, `WSManBackend`, `HvSocketBackend` |
 | `wsman` | WSMan client, SOAP envelope builder, operations |
-| `wsman/auth` | Basic, NTLM, Negotiate and Kerberos authentication |
+| `wsman/auth` | Basic, Digest, client certificates, NTLM, Negotiate and Kerberos |
 | `wsman/transport` | HTTP/TLS transport layer |
 | `hvsock` | Hyper-V Socket connectivity (Windows only) |
 | `winrs` | Windows Remote Shell (cmd.exe) support |

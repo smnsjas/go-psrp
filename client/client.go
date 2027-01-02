@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -44,6 +46,10 @@ const (
 	AuthNTLM
 	// AuthKerberos uses Kerberos authentication only (no NTLM fallback).
 	AuthKerberos
+	// AuthDigest uses HTTP Digest authentication.
+	AuthDigest
+	// AuthCertificate authenticates with a TLS client certificate.
+	AuthCertificate
 )
 
 // TransportType specifies the transport mechanism.
@@ -202,8 +208,16 @@ type Config struct {
 	// streams. Zero selects 100. This is independent of event subscriptions.
 	PipelineChannelCapacity int
 
-	// AuthType specifies the authentication type (Basic, NTLM, or Kerberos).
+	// AuthType selects the authentication mechanism for both WSMan connections.
 	AuthType AuthType
+
+	// ClientCertificate is required for AuthCertificate. Keep the key and
+	// chain immutable for the lifetime of the client. HTTPS proxies are
+	// unsupported with this method. An HTTP CONNECT proxy is supported.
+	ClientCertificate *tls.Certificate `json:"-"`
+
+	// TLSRootCAs supplies trusted server roots. Nil uses system roots.
+	TLSRootCAs *x509.CertPool `json:"-"`
 
 	// Username for authentication.
 	Username string
@@ -231,7 +245,12 @@ type Config struct {
 	// Transport specifies the transport mechanism (WSMan or HvSocket).
 	Transport TransportType
 
-	// WSManOptions controls SOAP request timeouts and language tags.
+	// WSManConfig is an optional snapshot of the local WinRM client policy.
+	// Start with wsman.DefaultClientConfig. No OS settings are read implicitly.
+	WSManConfig *wsman.ClientConfig
+
+	// WSManOptions controls SOAP timeouts and language tags. A supplied
+	// WSManConfig takes precedence over WSManOptions.NetworkDelay.
 	WSManOptions wsman.RequestOptions
 
 	// HvSocketOptions controls PowerShell Direct authentication and socket I/O.

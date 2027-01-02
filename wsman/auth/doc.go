@@ -2,7 +2,8 @@
 //
 // # Supported Authentication Methods
 //
-//   - Basic: HTTP Basic authentication over verified HTTPS
+//   - Basic and Digest over verified HTTPS by default
+//   - Certificate authentication over mutual TLS
 //   - NTLM: NT LAN Manager authentication over verified HTTPS
 //   - Kerberos: Via gokrb5 (pure Go) on all platforms, or Windows SSPI
 //   - Negotiate: mutually authenticated Kerberos with connection binding

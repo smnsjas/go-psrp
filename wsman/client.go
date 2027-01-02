@@ -627,7 +627,7 @@ func (c *Client) receiveEnvelope(ctx context.Context, req *request, expected xml
 
 	// MS-WSMV 3.2.4.1 adds NetworkDelayms to each operation's server budget.
 	// An earlier caller deadline or HTTP timeout still wins.
-	ctx, cancel := context.WithTimeout(ctx, req.timeout+networkDelay)
+	ctx, cancel := context.WithTimeout(ctx, req.timeout+c.options.networkDelay())
 	defer cancel()
 	respBody, status, postErr := c.transport.PostWithStatus(ctx, c.endpoint, body)
 	if status == http.StatusNoContent && req.Header.Action.Value == ActionReceive && postErr == nil && len(respBody) == 0 {
@@ -698,17 +698,25 @@ type streamBlock struct {
 
 type streamMarker bool
 
-// XML Schema booleans have a narrower spelling than Go's strconv.ParseBool.
 func (m *streamMarker) UnmarshalXMLAttr(attr xml.Attr) error {
-	switch strings.Trim(attr.Value, " \t\r\n") {
-	case xmlTrue, "1":
-		*m = true
-	case "false", "0":
-		*m = false
-	default:
-		return fmt.Errorf("invalid stream %s marker", attr.Name.Local)
+	v, err := parseXMLBool(attr.Value)
+	if err != nil {
+		return fmt.Errorf("stream %s marker: %w", attr.Name.Local, err)
 	}
+	*m = streamMarker(v)
 	return nil
+}
+
+// XML Schema booleans have a narrower spelling than Go's strconv.ParseBool.
+func parseXMLBool(text string) (bool, error) {
+	switch strings.Trim(text, " \t\r\n") {
+	case xmlTrue, "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, errors.New("invalid XML boolean")
+	}
 }
 
 type receiveResponse struct {
@@ -964,18 +972,21 @@ type PullOptions struct {
 	OperationTimeout time.Duration // WSMan operation header. Zero selects 20 seconds.
 }
 
-// Validate checks the requested limits without changing them.
+// Validate checks the requested limits with the default network delay.
 func (o PullOptions) Validate() error {
-	if o.MaxElements < 0 || o.MaxTime < 0 || o.OperationTimeout < 0 {
+	return RequestOptions{}.ValidatePull(o)
+}
+
+// ValidatePull checks the limits of a single Pull, including the configured
+// network delay. Use it before opening a subscription with a custom Pull timer.
+func (o RequestOptions) ValidatePull(pull PullOptions) error {
+	if pull.MaxElements < 0 || pull.MaxTime < 0 || pull.OperationTimeout < 0 {
 		return errors.New("WSMan Pull limits must be nonnegative")
 	}
-	if uint64(o.MaxElements) > math.MaxUint32 {
+	if uint64(pull.MaxElements) > math.MaxUint32 {
 		return errors.New("WSMan Pull element count exceeds the protocol limit")
 	}
-	if o.OperationTimeout > maxOperationTimeout {
-		return errors.New("WSMan Pull timeout exceeds the client timer limit")
-	}
-	return nil
+	return o.validateTimer(cmp.Or(pull.OperationTimeout, defaultPullTimeout))
 }
 
 // Pull retrieves items from a subscription or enumeration. Nonpositive
@@ -986,7 +997,7 @@ func (c *Client) Pull(ctx context.Context, resourceURI string, enumContext strin
 
 // PullWithOptions retrieves one batch without changing the client's other requests.
 func (c *Client) PullWithOptions(ctx context.Context, resourceURI, enumContext string, opts PullOptions) (*PullResponse, error) {
-	if err := opts.Validate(); err != nil {
+	if err := c.options.ValidatePull(opts); err != nil {
 		return nil, err
 	}
 

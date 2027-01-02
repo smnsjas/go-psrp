@@ -83,7 +83,10 @@ func TestShellLocales(t *testing.T) {
 
 func TestRequestOverrides(t *testing.T) {
 	const operationTimeout = "PT150S"
-	opts := RequestOptions{Locale: "fr-CA", OperationTimeout: 150 * time.Second, ReceiveTimeout: 1500 * time.Millisecond}
+	opts := RequestOptions{
+		Locale: "fr-CA", OperationTimeout: 150 * time.Second, ReceiveTimeout: 1500 * time.Millisecond,
+		NetworkDelay: 750 * time.Millisecond, // Never included in the wire timeout.
+	}
 	c, err := NewClientWithOptions("", nil, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -235,6 +238,27 @@ func TestOperationDeadline(t *testing.T) {
 			_, err := c.PullWithOptions(ctx, NsShell, "cursor", PullOptions{OperationTimeout: 3 * time.Second})
 			return err
 		})
+		opts := RequestOptions{
+			OperationTimeout: 2 * time.Second, ReceiveTimeout: 750 * time.Millisecond,
+			NetworkDelay: 1250 * time.Millisecond,
+		}
+		c, err := NewClientWithOptions(c.endpoint, tr, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(3250*time.Millisecond, func() error { return c.Delete(ctx, epr) })
+		check(2*time.Second, func() error {
+			_, err := c.Receive(ctx, epr, "cmd")
+			return err
+		})
+		check(21250*time.Millisecond, func() error {
+			_, err := c.Pull(ctx, NsShell, "cursor", 1)
+			return err
+		})
+		check(4250*time.Millisecond, func() error {
+			_, err := c.PullWithOptions(ctx, NsShell, "cursor", PullOptions{OperationTimeout: 3 * time.Second})
+			return err
+		})
 		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel()
 		check(300*time.Millisecond, func() error { return c.Delete(short, epr) })
@@ -247,10 +271,52 @@ func TestInvalidRequestOptions(t *testing.T) {
 	for _, opts := range []RequestOptions{
 		{Locale: "en_US"}, {DataLocale: "en\nUS"}, {Locale: " "},
 		{ReceiveTimeout: -1}, {OperationTimeout: -1},
+		{NetworkDelay: -1}, {NetworkDelay: 499 * time.Millisecond},
+		{NetworkDelay: 500*time.Millisecond + time.Nanosecond},
+		{NetworkDelay: (math.MaxUint32 + 1) * time.Millisecond},
+		{NetworkDelay: math.MaxInt64}, {OperationTimeout: math.MaxInt64},
 	} {
 		if _, err := NewClientWithOptions("", nil, opts); err == nil {
 			t.Errorf("accepted invalid settings %+v", opts)
 		}
+	}
+}
+
+func TestNetworkDelayTimerLimit(t *testing.T) {
+	const maxTimer = math.MaxUint32 * time.Millisecond
+	for _, delay := range []time.Duration{500 * time.Millisecond, 7 * time.Second} {
+		limit := maxTimer - delay
+		opts := RequestOptions{NetworkDelay: delay, OperationTimeout: limit, ReceiveTimeout: limit}
+		c, err := NewClientWithOptions("", nil, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := opts.ValidatePull(PullOptions{OperationTimeout: limit}); err != nil {
+			t.Fatalf("rejected maximum Pull timer with %v delay: %v", delay, err)
+		}
+		for _, d := range []time.Duration{limit + time.Nanosecond, math.MaxInt64} {
+			if err := (RequestOptions{NetworkDelay: delay, OperationTimeout: d}).Validate(); err == nil {
+				t.Errorf("accepted operation %v plus %v", d, delay)
+			}
+			if err := (RequestOptions{NetworkDelay: delay, ReceiveTimeout: d}).Validate(); err == nil {
+				t.Errorf("accepted receive %v plus %v", d, delay)
+			}
+			if _, err := c.PullWithOptions(t.Context(), "", "", PullOptions{OperationTimeout: d}); err == nil {
+				t.Errorf("accepted Pull %v plus %v", d, delay)
+			}
+		}
+	}
+	// Even with short custom deadlines, enumeration can issue a 20-second Pull.
+	opts := RequestOptions{NetworkDelay: maxTimer - 20*time.Second, OperationTimeout: time.Second}
+	if err := opts.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	opts.NetworkDelay += time.Millisecond
+	if err := opts.Validate(); err == nil {
+		t.Error("accepted delay exceeding the timer limit with the default Pull")
+	}
+	if err := (RequestOptions{NetworkDelay: maxTimer - time.Minute + time.Millisecond}).Validate(); err == nil {
+		t.Error("accepted delay exceeding the timer limit with the default operation timeout")
 	}
 }
 

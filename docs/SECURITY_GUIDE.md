@@ -9,7 +9,9 @@ Start with `client.DefaultConfig()`. For a hostname, this selects WinRM over ver
 | `client.AuthKerberos` | Kerberos only. The CLI equivalent is `-kerberos`. Windows uses SSPI and can use the current Windows account. Other platforms require a username and a password, credential cache or keytab in the Go API. |
 | `client.AuthNegotiate` | Default. The Windows provider requires mutual Kerberos authentication. If the non-Windows provider reports missing default Kerberos configuration, explicit username and password credentials can fall back to NTLM over verified HTTPS when neither a cache nor a keytab was supplied. A failed Kerberos login does not trigger this fallback. |
 | `client.AuthNTLM` | Requires a username, password and verified HTTPS. Enable NTLM channel binding with `cfg.EnableCBT = true` or `-ntlm -cbt` in the CLI. |
-| `client.AuthBasic` | Requires a username, password and verified HTTPS. Available through the Go API. |
+| `client.AuthBasic` | Uses a username and password. Defaults to verified HTTPS. |
+| `client.AuthDigest` | Requests a Digest challenge before sending SOAP. Defaults to verified HTTPS. |
+| `client.AuthCertificate` | Requires a TLS client certificate, its signing key and a verified server certificate. Windows maps the certificate to a remote account. |
 
 For example, this configuration selects the current Windows account and forbids NTLM fallback.
 
@@ -18,9 +20,31 @@ cfg := client.DefaultConfig()
 cfg.AuthType = client.AuthKerberos
 ```
 
-Kerberos works over verified HTTPS. If using HTTP, the client requires Kerberos message protection. Basic, NTLM and explicit `EnableCBT` all require verified HTTPS. The default Kerberos service principal is `WSMAN/<hostname>`. If an approved alias requires a different principal, set `cfg.TargetSPN` or `-spn` to the full registered service principal and retain certificate verification against the endpoint hostname.
+Kerberos works over verified HTTPS. Kerberos over HTTP uses message protection. NTLM and explicit `EnableCBT` require verified HTTPS. The default Kerberos service principal is `WSMAN/<hostname>`. If an approved alias requires a different principal, set `cfg.TargetSPN` or `-spn` to the full registered service principal and retain certificate verification against the endpoint hostname.
 
 [PowerShell Direct](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/powershell-direct) uses the local Hyper-V host and guest authentication. This client requires the VM GUID, a guest username and a password. WinRM listener and TLS options do not configure that transport.
+
+## WinRM client policy
+
+The Go API accepts a local [MS-WSMV client policy](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-wsmv/583e8c5c-0ba0-461c-b7b3-73fccd412a7c). Construct the policy from protocol defaults or import trusted local WinRM resource XML. Never let a remote server choose the client's authentication policy.
+
+```go
+policy := wsman.DefaultClientConfig()
+policy.Auth = wsman.ClientAuth{Kerberos: true}
+cfg := client.DefaultConfig()
+cfg.AuthType = client.AuthKerberos
+cfg.WSManConfig = &policy
+```
+
+For a full Client resource, call `policy.ApplyResource(wsman.ResourceURIClientConfig, clientXML)`. For a separate Auth resource, use `wsman.ResourceURIClientAuth`. Check the returned error before creating a client. Each update replaces that resource. Omitted settings take protocol defaults, so use a complete Auth resource to preserve existing restrictions. Importing XML does not change Windows settings. The client does not read local policy automatically.
+
+The endpoint URL takes precedence over the configured path and port. If the URL omits the port, an explicit `cfg.Port` takes precedence over the policy's default ports. The default prefix is `wsman`. The client adds `NetworkDelayMS` to each operation budget, including Receive and Pull. The default is 5000 ms. This setting overrides `WSManOptions.NetworkDelay`. Caller and HTTP deadlines may expire earlier.
+
+The client checks the selected method before initializing authentication. Direct NTLM uses the Negotiate switch. Automatic Negotiate requires both Negotiate and Kerberos because it can select Kerberos. Explicit Kerberos needs only the Kerberos switch. The CredSSP flag is retained for XML compatibility. The client never initiates CredSSP or delegates credentials.
+
+**Unencrypted HTTP is off by default.** Basic exposes the password and Digest leaves SOAP data readable. Both modes require an explicit authentication selection, HTTP, `AllowUnencrypted` and a matching `TrustedHosts` entry. Neither authenticates the server in this mode. Use verified HTTPS in production. Avoid wildcard trust. The client uses a direct connection for this exception and rejects explicit proxies and redirects. TrustedHosts cannot override failed TLS verification.
+
+For mutual TLS, load a certificate and key using `tls.LoadX509KeyPair`, check the error and set `cfg.ClientCertificate` to the returned certificate's address. Set `cfg.AuthType = client.AuthCertificate`. Use `cfg.TLSRootCAs` for a private CA or leave it nil for system trust. Keep the key and chain immutable while in use. Direct connections and HTTP CONNECT are supported. HTTPS proxies are refused to avoid presenting the client certificate to the proxy. The server must request the certificate and support certificate mapping.
 
 ## Keep scripts separate from untrusted input
 

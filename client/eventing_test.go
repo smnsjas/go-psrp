@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -208,10 +209,25 @@ func TestSubscribeOptionsValidation(t *testing.T) {
 	}
 }
 
+func TestSubscribeRejectsExcessivePullTimer(t *testing.T) {
+	opt := SubscribeOptions{PullOptions: wsman.PullOptions{OperationTimeout: math.MaxUint32*time.Millisecond - 5*time.Second}}
+	if err := opt.Validate(); err != nil {
+		t.Fatalf("Pull should fit the default delay: %v", err)
+	}
+	// A longer network allowance must fail before opening a subscription.
+	c := &Client{config: Config{WSManOptions: wsman.RequestOptions{NetworkDelay: 6 * time.Second}}}
+	if _, err := c.Subscribe(t.Context(), "query", opt); err == nil || errors.Is(err, ErrNotConnected) {
+		t.Fatalf("expected Pull timer validation before connecting: %v", err)
+	}
+}
+
 // subscribeWithPull uses a real WSMan client with a scripted HTTP peer.
-func subscribeWithPull(t *testing.T, opts SubscribeOptions, pull func(context.Context, string) (string, error)) *EventSubscription {
+func subscribeWithPull(t *testing.T, opts SubscribeOptions, delay time.Duration, pull func(context.Context, string) (string, error)) *EventSubscription {
 	t.Helper()
-	c, err := New("https://server", Config{Username: testUsername, Password: testPassword, AuthType: AuthBasic})
+	c, err := New("https://server", Config{
+		Username: testUsername, Password: testPassword, AuthType: AuthBasic,
+		WSManOptions: wsman.RequestOptions{NetworkDelay: delay},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +276,7 @@ func TestSubscribeDropNewestCountsBatchesWithFullErrorQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pulls := 0
 		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, ErrorBuffer: 1}
-		sub := subscribeWithPull(t, opts, func(context.Context, string) (string, error) {
+		sub := subscribeWithPull(t, opts, 0, func(context.Context, string) (string, error) {
 			pulls++
 			return fmt.Sprintf("<Event>%d</Event><Event/>", pulls), nil
 		})
@@ -285,7 +301,7 @@ func TestSubscribeBlockResumesAndStopsOnClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pulls := 0
 		opts := SubscribeOptions{PollInterval: time.Second, EventBuffer: 1, OverflowPolicy: EventOverflowBlock}
-		sub := subscribeWithPull(t, opts, func(context.Context, string) (string, error) {
+		sub := subscribeWithPull(t, opts, 0, func(context.Context, string) (string, error) {
 			pulls++
 			return fmt.Sprintf("<Event>%d</Event>", pulls), nil
 		})
@@ -313,19 +329,23 @@ func TestSubscribeBlockResumesAndStopsOnClose(t *testing.T) {
 
 func TestSubscribePullTimeout(t *testing.T) {
 	longPoll := wsman.PullOptions{OperationTimeout: time.Minute}
+	maxPoll := wsman.PullOptions{OperationTimeout: math.MaxUint32*time.Millisecond - 500*time.Millisecond}
 	for _, tt := range []struct {
-		name string
-		opts SubscribeOptions
-		want time.Duration
+		name  string
+		opts  SubscribeOptions
+		delay time.Duration
+		want  time.Duration
 	}{
-		{"default operation plus network delay", SubscribeOptions{}, 25 * time.Second},
-		{"default client cap", SubscribeOptions{PullOptions: longPoll}, 45 * time.Second},
-		{"configured client cap", SubscribeOptions{PullTimeout: 51 * time.Second, PullOptions: longPoll}, 51 * time.Second},
-		{"earlier expiry", SubscribeOptions{Expires: 9 * time.Second}, 7 * time.Second},
+		{"default operation plus network delay", SubscribeOptions{}, 0, 25 * time.Second},
+		{"custom network delay", SubscribeOptions{}, 750 * time.Millisecond, 20750 * time.Millisecond},
+		{"maximum timer with minimum delay", SubscribeOptions{PullOptions: maxPoll}, 500 * time.Millisecond, 45 * time.Second},
+		{"default client cap", SubscribeOptions{PullOptions: longPoll}, 0, 45 * time.Second},
+		{"configured client cap", SubscribeOptions{PullTimeout: 51 * time.Second, PullOptions: longPoll}, 0, 51 * time.Second},
+		{"earlier expiry", SubscribeOptions{Expires: 9 * time.Second}, 0, 7 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				sub := subscribeWithPull(t, tt.opts, func(ctx context.Context, _ string) (string, error) {
+				sub := subscribeWithPull(t, tt.opts, tt.delay, func(ctx context.Context, _ string) (string, error) {
 					deadline, ok := ctx.Deadline()
 					if !ok || time.Until(deadline) != tt.want {
 						t.Errorf("pull timeout = %v, want %v", time.Until(deadline), tt.want)
@@ -361,7 +381,7 @@ func TestSubscribePullRequest(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				opts := SubscribeOptions{PullTimeout: 9 * time.Second, PullOptions: tt.pull}
-				sub := subscribeWithPull(t, opts, func(ctx context.Context, body string) (string, error) {
+				sub := subscribeWithPull(t, opts, 0, func(ctx context.Context, body string) (string, error) {
 					deadline, ok := ctx.Deadline()
 					if !ok || time.Until(deadline) != opts.PullTimeout {
 						t.Error("unexpected client deadline")

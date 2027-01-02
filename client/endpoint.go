@@ -1,6 +1,7 @@
 package client
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"math"
@@ -67,7 +68,15 @@ func (c *Config) validateSessionLimits() error {
 }
 
 func (c *Config) validateWSMan() error {
-	if err := c.WSManOptions.Validate(); err != nil {
+	if c.WSManConfig != nil {
+		if err := c.WSManConfig.Validate(); err != nil {
+			return err
+		}
+		if !c.authEnabled(c.WSManConfig.Auth) {
+			return errors.New("selected authentication is disabled by WinRM client policy")
+		}
+	}
+	if err := c.requestOptions().Validate(); err != nil {
 		return err
 	}
 	if c.ResourceURI != "" {
@@ -87,9 +96,13 @@ func (c *Config) validateWSMan() error {
 
 func (c *Config) validateCredentials() error {
 	switch c.AuthType {
-	case AuthBasic, AuthNTLM:
+	case AuthBasic, AuthNTLM, AuthDigest:
 		if c.Username == "" || c.Password == "" {
-			return errors.New("credentials are required for Basic and NTLM")
+			return errors.New("credentials are required for Basic, Digest and NTLM")
+		}
+	case AuthCertificate:
+		if c.ClientCertificate == nil {
+			return errors.New("a TLS client certificate is required")
 		}
 	case AuthKerberos, AuthNegotiate:
 		if c.Username == "" {
@@ -142,12 +155,13 @@ func endpointURL(target string, cfg Config) (*url.URL, error) {
 	if u.Scheme == schemeHTTP && cfg.UseTLS {
 		return nil, errors.New("an HTTP endpoint conflicts with UseTLS")
 	}
+	settings := cfg.clientSettings()
 	if u.Port() == "" {
 		port := cfg.Port
 		if port == 0 {
-			port = 5985
+			port = int(settings.DefaultPorts.HTTP)
 			if u.Scheme == schemeHTTPS {
-				port = 5986
+				port = int(settings.DefaultPorts.HTTPS)
 			}
 		}
 		u.Host = net.JoinHostPort(u.Hostname(), strconv.Itoa(port))
@@ -155,34 +169,42 @@ func endpointURL(target string, cfg Config) (*url.URL, error) {
 		return nil, errors.New("invalid WinRM URL port")
 	}
 	if u.Path == "" {
-		u.Path = "/wsman"
+		u.Path = "/" + settings.URLPrefix
 	}
 	return u, nil
 }
 
-func endpointAuth(host string, cfg Config) (auth.Authenticator, error) {
+func endpointAuth(u *url.URL, cfg Config) (auth.Authenticator, error) {
 	creds := auth.Credentials{Username: cfg.Username, Password: cfg.Password, Domain: cfg.Domain}
-	safeTLS := cfg.UseTLS && !cfg.InsecureSkipVerify
-	if (cfg.AuthType == AuthBasic || cfg.AuthType == AuthNTLM || cfg.EnableCBT) && !safeTLS {
-		return nil, errors.New("verified HTTPS is required for Basic, NTLM and channel binding")
-	}
 	switch cfg.AuthType {
 	case AuthBasic:
-		return auth.NewBasicAuth(creds), nil
+		a := auth.NewBasicAuth(creds)
+		if !cfg.UseTLS {
+			a.UnencryptedEndpoint = u.String()
+		}
+		return a, nil
+	case AuthDigest:
+		a := auth.NewDigestAuth(creds)
+		if !cfg.UseTLS {
+			a.UnencryptedEndpoint = u.String()
+		}
+		return a, nil
+	case AuthCertificate:
+		return auth.NewCertificateAuth(*cfg.ClientCertificate)
 	case AuthNTLM:
 		return auth.NewNTLMAuth(creds, auth.WithCBT(cfg.EnableCBT)), nil
 	}
 	spn := cfg.TargetSPN
 	if spn == "" {
-		spn = "WSMAN/" + host
+		spn = "WSMAN/" + u.Hostname()
 	}
-	canNegotiate := cfg.AuthType == AuthNegotiate && safeTLS
+	canNegotiate := cfg.AuthType == AuthNegotiate && cfg.UseTLS && !cfg.InsecureSkipVerify
 	provider, err := auth.NewKerberosProvider(auth.KerberosProviderConfig{
 		Negotiate: canNegotiate,
 		TargetSPN: spn, Realm: cfg.Realm, Krb5ConfPath: cfg.Krb5ConfPath, KeytabPath: cfg.KeytabPath, CCachePath: cfg.CCachePath, Credentials: &creds, UseSSO: auth.SupportsSSO() && cfg.Username == "",
 	})
 	if err != nil {
-		if canNegotiate && errors.Is(err, auth.ErrNoKerberosConfig) && canUsePasswordFallback(creds, cfg) {
+		if canUsePasswordFallback(cfg, err) {
 			return auth.NewNTLMAuth(creds, auth.WithCBT(cfg.EnableCBT)), nil
 		}
 		return nil, fmt.Errorf("create Kerberos provider: %w", err)
@@ -190,8 +212,10 @@ func endpointAuth(host string, cfg Config) (auth.Authenticator, error) {
 	return auth.NewNegotiateAuth(provider), nil
 }
 
-func canUsePasswordFallback(creds auth.Credentials, cfg Config) bool {
-	return creds.Username != "" && creds.Password != "" && cfg.KeytabPath == "" && cfg.CCachePath == ""
+func canUsePasswordFallback(cfg Config, err error) bool {
+	return cfg.AuthType == AuthNegotiate && cfg.UseTLS && !cfg.InsecureSkipVerify &&
+		errors.Is(err, auth.ErrNoKerberosConfig) && cfg.Krb5ConfPath == "" &&
+		cfg.Username != "" && cfg.Password != "" && cfg.KeytabPath == "" && cfg.CCachePath == ""
 }
 
 // New validates the effective destination before constructing any authentication context.
@@ -221,11 +245,14 @@ func New(hostname string, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg.UseTLS = u.Scheme == schemeHTTPS
+	cfg.snapshotWSMan(u)
+	if err := cfg.applyEndpointPolicy(u); err != nil {
+		return nil, err
+	}
 	cfg.Port, _ = strconv.Atoi(u.Port())
 	c.endpoint = u.String()
 	c.config = cfg
-	a, err := endpointAuth(u.Hostname(), cfg)
+	a, err := endpointAuth(u, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +263,7 @@ func New(hostname string, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	readerAuth, err := endpointAuth(u.Hostname(), cfg)
+	readerAuth, err := endpointAuth(u, cfg)
 	if err != nil {
 		return nil, errors.Join(err, c.wsman.Close())
 	}
@@ -252,7 +279,9 @@ func New(hostname string, cfg Config) (*Client, error) {
 }
 
 func newWSManClient(endpoint string, cfg Config, a auth.Authenticator) (*wsman.Client, *transport.HTTPTransport, error) {
-	tr := transport.NewHTTPTransport(transport.WithTimeout(cfg.Timeout), transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify), transport.WithProxy(cfg.ProxyURL))
+	tr := transport.NewHTTPTransport(transport.WithTimeout(cfg.Timeout), transport.WithProxy(cfg.ProxyURL),
+		transport.WithTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: cfg.TLSRootCAs}),
+		transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify))
 	tr.Client().Transport = a.Transport(tr.Client().Transport)
 	wc, err := wsman.NewClientWithOptions(endpoint, tr, cfg.WSManOptions)
 	if err != nil {
