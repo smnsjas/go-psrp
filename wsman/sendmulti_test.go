@@ -290,6 +290,9 @@ func TestSendMulti_CommandIDInStreams(t *testing.T) {
 			if hasAttr != tc.wantAttr {
 				t.Errorf("CommandId present = %v, want %v", hasAttr, tc.wantAttr)
 			}
+			if !tc.wantAttr && strings.Contains(receivedBody, ` End="`) {
+				t.Error("sent End on a shell-level stream")
+			}
 		})
 	}
 }

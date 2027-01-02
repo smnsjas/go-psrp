@@ -3,6 +3,7 @@ package powershell
 import (
 	"context"
 	"errors"
+	"io"
 	"slices"
 	"testing"
 
@@ -104,6 +105,88 @@ func TestWSManBackend_ShellID(t *testing.T) {
 	}
 }
 
+func TestPoolReceiverPreservesHandshakeBytes(t *testing.T) {
+	primary := &mockTransportClient{receiveFunc: func(_ context.Context, _ *wsman.EndpointReference, id string) (*wsman.ReceiveResult, error) {
+		if id == mockCommandID {
+			return &wsman.ReceiveResult{Stdout: []byte("command")}, nil
+		}
+		return &wsman.ReceiveResult{Stdout: []byte("open+pending")}, nil
+	}}
+	receiver := &mockTransportClient{receiveFunc: func(_ context.Context, _ *wsman.EndpointReference, id string) (*wsman.ReceiveResult, error) {
+		if id != "" {
+			t.Errorf("command %q reached the pool receiver", id)
+		}
+		return &wsman.ReceiveResult{Stdout: []byte("+event")}, nil
+	}}
+	epr := dummyEPR()
+	tr := NewWSManTransport(primary, epr, "")
+	b := NewWSManBackend(primary, tr)
+	b.SetPoolReceiver(receiver)
+	pool := runspace.New(tr, uuid.New())
+	read := func(r io.Reader, want string) {
+		t.Helper()
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(r, buf); err != nil || string(buf) != want {
+			t.Fatalf("read %q, %v, want %q", buf, err, want)
+		}
+	}
+	read(tr, "open")
+	pool.ResumeOpened()
+	b.publishShell(pool, epr)
+	read(tr, "+pending+event")
+	pl, err := pool.CreatePipeline("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, release, err := b.PreparePipeline(t.Context(), pl, "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read(reader, "command")
+	if err := pool.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Write([]byte("late")); !errors.Is(err, ErrPoolClosed) {
+		t.Errorf("write to disconnected shell: %v", err)
+	}
+	release()
+	if err := pool.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(t.Context()); err != nil || primary.deleteCalled || primary.signals != 0 {
+		t.Fatalf("detached shell cleanup: %v, delete=%t, signals=%d", err, primary.deleteCalled, primary.signals)
+	}
+}
+
+func TestPoolSendFaultBreaksPool(t *testing.T) {
+	client := &mockTransportClient{sendFunc: func(_ context.Context, _ *wsman.EndpointReference, id, stream string, _ []byte) error {
+		if id != "" || stream != promptStream {
+			t.Error("misrouted pool host response")
+		}
+		return &wsman.Fault{Code: "Receiver"}
+	}}
+	epr := dummyEPR()
+	tr := NewWSManTransport(client, epr, "")
+	b := NewWSManBackend(client, tr)
+	pool := runspace.New(tr, uuid.New())
+	pool.ResumeOpened()
+	b.publishShell(pool, epr)
+	pl, err := pool.CreatePipeline("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl.OnDone(func() {
+		if !b.mu.TryLock() {
+			t.Error("pool cleanup ran under the backend lock")
+			return
+		}
+		b.mu.Unlock()
+	})
+	if err := tr.SendHostResponse(t.Context(), uuid.Nil, [][]byte{{1}}); !wsman.IsFault(err) || pool.State() != runspace.StateBroken {
+		t.Fatalf("host reply fault: err=%v state=%s", err, pool.State())
+	}
+}
+
 // TestWSManBackend_Close verifies close calls Delete.
 func TestWSManBackend_Close(t *testing.T) {
 	mock := &mockWSManClientForPool{
@@ -199,6 +282,35 @@ func TestWSManBackend_PreparePipeline(t *testing.T) {
 	cleanup()
 	if mock.signals != 1 {
 		t.Fatalf("cleanup sent %d termination signals, want one", mock.signals)
+	}
+}
+
+func TestRemoteDisconnectDuringClose(t *testing.T) {
+	mock := &mockWSManClientForPool{}
+	tr := NewWSManTransport(mock, nil, "")
+	b := NewWSManBackend(mock, tr)
+	b.SetEPR(dummyEPR())
+	b.SetOpened(true)
+	pool := runspace.New(tr, uuid.New())
+	b.pool = pool
+	pool.ResumeOpened()
+	events := pool.UserEvents()
+
+	// Hold the transport callback until the subscriber finishes local close.
+	b.mu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- pool.Disconnect() }()
+	<-events
+	err := pool.Close(t.Context())
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(t.Context()); err != nil || mock.deleteCalled {
+		t.Fatalf("detached shell deleted=%t, close error=%v", mock.deleteCalled, err)
 	}
 }
 

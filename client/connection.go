@@ -60,6 +60,9 @@ func (c *Client) newBackend(id uuid.UUID) (powershell.RunspaceBackend, error) {
 		return nil, errors.New("missing WSMan client")
 	}
 	b := powershell.NewWSManBackend(c.wsman, powershell.NewWSManTransport(c.wsman, nil, ""))
+	if c.poolReader != nil {
+		b.SetPoolReceiver(c.poolReader)
+	}
 	b.SetResourceURI(c.buildResourceURI())
 	b.SetIdleTimeout(c.config.IdleTimeout)
 	return b, nil
@@ -70,6 +73,11 @@ func (c *Client) openPool(ctx context.Context, b powershell.RunspaceBackend, r c
 		return nil, fmt.Errorf("connect backend: %w", err)
 	}
 	pool := runspace.New(b.Transport(), r.poolID)
+	if c.config.Host != nil {
+		if err := pool.SetHost(c.config.Host); err != nil {
+			return nil, err
+		}
+	}
 	if logger != nil {
 		if err := pool.SetSlogLogger(logger); err != nil {
 			return nil, err
@@ -202,7 +210,7 @@ func (c *Client) openAndPublishSession(ctx context.Context, r connectionRequest,
 	if r.restore && c.wsman != nil {
 		// A full Connect represents a new WSMan client. SessionId from the old
 		// client belongs to the lighter Reconnect exchange, which we do not use.
-		c.wsman.SetSessionID("uuid:" + strings.ToUpper(uuid.NewString()))
+		c.SetSessionID("uuid:" + strings.ToUpper(uuid.NewString()))
 	}
 	pool, err := c.openPool(ctx, b, r, logger)
 	if err == nil {
@@ -232,6 +240,7 @@ func (c *Client) drainSession(ctx context.Context, previous powershell.RunspaceB
 	// No new operations can start while connected is false. Finish old reads
 	// before taking the recovery snapshot or changing the WSMan session ID.
 	c.operations.Wait()
+	_ = c.stopPoolReceiver(ctx)
 	if r.restore && r.jobs == nil {
 		c.mu.Lock()
 		if c.psrpPool != nil {
@@ -258,6 +267,11 @@ func (c *Client) publishSession(ctx context.Context, r connectionRequest, b powe
 	}
 	if c.closed {
 		return errors.New("closed during connection")
+	}
+	if _, ok := b.(*powershell.WSManBackend); ok && c.poolReader != nil {
+		if err := c.startPoolReceiver(pool, b); err != nil {
+			return err
+		}
 	}
 	c.backend, c.psrpPool, c.poolID, c.securityLogger = b, pool, r.poolID, security
 	c.session, c.endSession = context.WithCancel(context.Background())
@@ -312,7 +326,7 @@ func (c *Client) trackWSManLocked(ctx context.Context) (context.Context, func())
 func (c *Client) Disconnect(ctx context.Context) error {
 	c.lifecycle.Lock()
 	c.mu.Lock()
-	if c.closed || !c.connected || c.backend == nil || c.psrpPool == nil {
+	if c.closed || !c.connectionHealthyLocked() || c.backend == nil || c.psrpPool == nil {
 		c.mu.Unlock()
 		c.lifecycle.Unlock()
 		return ErrNotConnected
@@ -347,7 +361,9 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	c.reconnectMgr = nil
 	c.mu.Unlock()
 	c.stopKeepaliveAndWait()
+	c.joinPoolReceiver()
 	if fault {
+		c.operations.Wait()
 		cleanup, cancel := cleanupContext(ctx)
 		err = errors.Join(err, backend.Close(cleanup))
 		cancel()
@@ -434,17 +450,13 @@ func (c *Client) closeResources(ctx context.Context, strategy CloseStrategy, err
 	ctx, cancel := cleanupContext(ctx)
 	defer cancel()
 	if pool != nil {
-		for _, id := range pool.GetActivePipelineIDs() {
-			if pl, ok := pool.Pipeline(id); ok {
-				pl.Cancel()
-			}
-		}
-		if pool.State() == runspace.StateDisconnected || (active && strategy != CloseStrategyForce && pool.State() == runspace.StateOpened) {
-			err = pool.Close(ctx)
-		}
+		err = errors.Join(err, c.closePool(ctx, pool, active && strategy != CloseStrategyForce))
 	}
 	if b != nil && strategy != CloseStrategyForce && (c.IsHvSocket() || active) {
 		err = errors.Join(err, b.Close(ctx))
+	}
+	if c.poolReader != nil {
+		err = errors.Join(err, c.poolReader.Close())
 	}
 	if c.wsman != nil {
 		err = errors.Join(err, c.wsman.Close())
@@ -457,4 +469,19 @@ func (c *Client) closeResources(ctx context.Context, strategy CloseStrategy, err
 		}
 	}
 	return err
+}
+
+func (c *Client) closePool(ctx context.Context, pool *runspace.Pool, graceful bool) error {
+	for _, id := range pool.GetActivePipelineIDs() {
+		if pl, ok := pool.Pipeline(id); ok {
+			pl.Cancel()
+		}
+	}
+	if c.receiverDone != nil {
+		return c.stopPoolReceiver(ctx)
+	}
+	if pool.State() == runspace.StateDisconnected || (graceful && pool.State() == runspace.StateOpened) {
+		return pool.Close(ctx)
+	}
+	return nil
 }

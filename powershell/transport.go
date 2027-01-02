@@ -106,13 +106,26 @@ func (t *WSManTransport) ReadContext(ctx context.Context, p []byte) (int, error)
 	return n, nil
 }
 
-// Close signals the command to terminate.
+// Close records a pool detach or signals a command to terminate.
 func (t *WSManTransport) Close() error {
 	client, epr, id, ctx := t.snapshot()
-	if client == nil || epr == nil || id == "" {
+	if client == nil || epr == nil {
+		return nil
+	}
+	if id == "" {
+		if shell, ok := client.(*shellClient); ok {
+			shell.closePool(epr)
+		}
 		return nil
 	}
 	return client.Signal(ctx, epr, id, SignalTerminate)
+}
+
+// setClient preserves unread bytes from the last handshake response.
+func (t *WSManTransport) setClient(client PoolClient) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.client = client
 }
 
 // Configure sets the WSMan client and IDs for the transport.
