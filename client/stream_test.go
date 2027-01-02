@@ -40,7 +40,7 @@ func TestExecuteStream_Streaming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := pipelineFixture{pw, stream.pipeline.ID()}
+	server := pipelineFixture{pw, c.psrpPool.ID(), stream.pipeline.ID()}
 	for _, want := range []int32{1, 2} {
 		sendOutput(t, server, want)
 		select {

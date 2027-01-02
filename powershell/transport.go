@@ -2,8 +2,10 @@ package powershell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/wsman"
@@ -12,6 +14,7 @@ import (
 const (
 	inputStream  = "stdin"
 	promptStream = "pr"
+	stopSignal   = "powershell/signal/crtl_c"
 )
 
 // WSManTransport bridges a WSMan command to go-psrpcore's io.ReadWriter.
@@ -78,7 +81,7 @@ func (t *WSManTransport) WriteContext(ctx context.Context, p []byte) (int, error
 		return 0, err
 	}
 	if err := client.Send(ctx, epr, id, inputStream, p); err != nil {
-		return 0, fmt.Errorf("wsman send: %w", err)
+		return 0, fmt.Errorf("wsman send: %w", signalCommandFault(ctx, client, epr, id, err))
 	}
 	return len(p), nil
 }
@@ -96,7 +99,11 @@ func (t *WSManTransport) ReadContext(ctx context.Context, p []byte) (int, error)
 	t.mu.Lock()
 	reader, client, epr, id := t.reader, t.client, t.epr, t.commandID
 	t.mu.Unlock()
-	return reader.read(ctx, p, client, epr, id)
+	n, err := reader.read(ctx, p, client, epr, id)
+	if err != nil {
+		return n, signalCommandFault(ctx, client, epr, id, err)
+	}
+	return n, nil
 }
 
 // Close signals the command to terminate.
@@ -202,9 +209,24 @@ func (t *WSManTransport) send(ctx context.Context, id uuid.UUID, stream string, 
 		err = client.SendMulti(ctx, epr, cmd, stream, data)
 	}
 	if err != nil {
+		// Core already stops the pipeline when a host callback fails.
+		if stream != promptStream {
+			err = signalCommandFault(ctx, client, epr, cmd, err)
+		}
 		return fmt.Errorf("wsman send %s: %w", stream, err)
 	}
 	return nil
+}
+
+// A command fault requires a PowerShell stop before the caller releases the
+// command (MS-PSRP 3.1.5.3.13). Empty polls and local errors are not faults.
+func signalCommandFault(ctx context.Context, client PoolClient, epr *wsman.EndpointReference, id string, err error) error {
+	if id == "" || !wsman.IsFault(err) {
+		return err
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return errors.Join(err, client.Signal(cleanup, epr, id, stopSignal))
 }
 
 // SignalPipeline stops a running pipeline. Terminate is a separate cleanup
@@ -214,7 +236,7 @@ func (t *WSManTransport) SignalPipeline(ctx context.Context, id uuid.UUID) error
 	if err != nil {
 		return err
 	}
-	return client.Signal(ctx, epr, cmd, "powershell/signal/crtl_c")
+	return client.Signal(ctx, epr, cmd, stopSignal)
 }
 
 func (t *WSManTransport) target(id uuid.UUID, allowPool bool) (PoolClient, *wsman.EndpointReference, string, error) {

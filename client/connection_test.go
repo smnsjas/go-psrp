@@ -46,8 +46,8 @@ func wireHandshake(t *testing.T, pool uuid.UUID) string {
 const (
 	wsmanSendReply          = `<SendResponse xmlns="` + wsman.NsShell + `"/>`
 	wsmanSignalReply        = `<SignalResponse xmlns="` + wsman.NsShell + `"/>`
-	wsmanDeleteReply        = "<DeleteResponse/>"
-	wsmanDisconnectReply    = "<DisconnectResponse/>"
+	wsmanDeleteReply        = wsman.ActionDeleteResponse
+	wsmanDisconnectReply    = wsman.ActionDisconnectResponse
 	asyncResourceURI        = "http://schemas.microsoft.com/powershell/CustomEndpoint"
 	asyncServerCommand      = "urn:winrm:server-command"
 	asyncRecoveredOutput    = "recovered"
@@ -313,11 +313,14 @@ func (f *asyncWSManFixture) restoreSession(c *Client, pipelineID string) *Client
 	if err := c.Disconnect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if c.State() != runspace.StateDisconnected || c.IsConnected() || c.PendingPipelineCount() != 1 {
+		t.Fatal("disconnect did not detach the pool while preserving job metadata")
+	}
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if f.signals.Load() != 0 {
-		t.Fatal("detaching terminated the command")
+	if f.signals.Load() != 0 || c.State() != runspace.StateClosed {
+		t.Fatal("detaching must close only local state and preserve the command")
 	}
 	c = f.client()
 	saved, err := LoadState(path)
@@ -482,7 +485,7 @@ func TestHandshakeRollbackAndLogPrivacy(t *testing.T) {
 			c := fixtureWSMan(t, func(ctx context.Context, body string) (string, error) {
 				switch {
 				case strings.Contains(body, wsman.ActionCreate):
-					return `<ResourceCreated><ReferenceParameters><SelectorSet><Selector Name="ShellId">` + uuid.NewString() + `</Selector></SelectorSet></ReferenceParameters></ResourceCreated>`, nil
+					return wireShellCreated(uuid.NewString()), nil
 				case strings.Contains(body, wsman.ActionReceive):
 					return "", errors.New(marker)
 				case strings.Contains(body, wsman.ActionDelete):
@@ -571,10 +574,16 @@ func TestConcurrentReceiveAndMalformedRecord(t *testing.T) {
 	for i := range 12 {
 		wg.Go(func() {
 			id := uuid.New()
-			pl := pipeline.NewWithID(nil, uuid.Nil, id)
+			pool := runspace.New(&DummyReadWriter{}, uuid.New())
+			pool.ResumeOpened()
+			pl := pipeline.NewWithID(pool, pool.ID(), id)
+			if err := pool.AdoptPipeline(pl); err != nil {
+				t.Error(err)
+				return
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			output := psrpRecord(t, uuid.Nil, id, messages.MessageTypePipelineOutput, fmt.Sprintf("<I32>%d</I32>", i))
+			output := psrpRecord(t, pool.ID(), id, messages.MessageTypePipelineOutput, fmt.Sprintf("<I32>%d</I32>", i))
 			fragmenter := fragments.NewFragmenter(42)
 			pieces, err := fragmenter.Fragment(output[fragments.HeaderSize:])
 			if err != nil {
@@ -590,9 +599,9 @@ func TestConcurrentReceiveAndMalformedRecord(t *testing.T) {
 				}
 				data = append(data, encoded...)
 			}
-			data = append(data, psrpRecord(t, uuid.Nil, id, messages.MessageTypeErrorRecord, "<bad")...)
-			data = append(data, psrpRecord(t, uuid.Nil, id, messages.MessageTypePipelineState, "<I32>4</I32>")...)
-			join := c.receive(ctx, bytes.NewReader(data), pl, nil)
+			data = append(data, psrpRecord(t, pool.ID(), id, messages.MessageTypeErrorRecord, "<bad")...)
+			data = append(data, psrpRecord(t, pool.ID(), id, messages.MessageTypePipelineState, "<I32>4</I32>")...)
+			join := c.receive(ctx, bytes.NewReader(data), pl, pool)
 			sr := c.watchPipeline(ctx, pl, func() { cancel(); join() })
 			result, err := c.collect(sr)
 			if !errors.Is(err, ErrMalformedOutput) || !result.HadErrors || len(result.Output) != 1 || fmt.Sprint(result.Output[0]) != fmt.Sprint(i) {
@@ -674,6 +683,159 @@ func (f *streamWSManFixture) sendInputAndStop(ctx context.Context, c *Client, fo
 	}
 	if err := sr.Wait(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Wait: %v", err)
+	}
+}
+
+const soapFaultReply = `<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>
+	<s:Reason><s:Text xml:lang="en-US">test fault</s:Text></s:Reason></s:Fault>`
+
+type faultPeer struct {
+	streamWSManFixture
+	action  string
+	shell   uuid.UUID
+	deletes atomic.Int32
+}
+
+func (f *faultPeer) respond(ctx context.Context, body string) (string, error) {
+	switch {
+	case strings.Contains(body, wsman.ActionDelete):
+		if !strings.Contains(body, f.shell.String()) {
+			f.t.Error("deleted the wrong shell")
+		}
+		f.deletes.Add(1)
+		return wsmanDeleteReply, nil
+	case strings.Contains(body, wsman.ActionSignal):
+		if !strings.Contains(body, `CommandId="server-id"`) {
+			f.t.Error("signal targeted the wrong command")
+		}
+		if f.action != wsman.ActionDisconnect && f.signals.Load() == 0 && !strings.Contains(body, "powershell/signal/crtl_c") {
+			f.t.Error("command fault did not signal a PowerShell stop")
+		}
+	case strings.Contains(body, f.action):
+		if f.action != wsman.ActionReceive || strings.Contains(body, wsmanCommandIDAttribute) {
+			return soapFaultReply, nil
+		}
+	}
+	return f.handle(ctx, body)
+}
+
+func TestWSManFaultScope(t *testing.T) {
+	for _, action := range []string{wsman.ActionDisconnect, wsman.ActionSend, wsman.ActionReceive} {
+		t.Run(filepath.Base(action), func(t *testing.T) {
+			f := &faultPeer{action: action, shell: uuid.New()}
+			f.t, f.poolID, f.started = t, uuid.New(), make(chan struct{})
+			c := fixtureWSMan(t, f.respond)
+			attachStreamFixture(t, c, f.poolID, f.shell)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			sr, err := c.ExecuteStreamWithInput(ctx, "example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantSignals := int32(2)
+			switch action {
+			case wsman.ActionSend:
+				if err := sr.SendInput(ctx, 1); !wsman.IsFault(err) {
+					t.Fatalf("lost input fault: %v", err)
+				}
+			case wsman.ActionDisconnect:
+				wantSignals = 1
+				f.disconnect(ctx, c)
+			}
+			if err := sr.Wait(); !wsman.IsFault(err) || sr.pipeline.State() != pipeline.StateFailed || f.signals.Load() != wantSignals {
+				t.Fatalf("pipeline state=%v, signals=%d, err=%v", sr.pipeline.State(), f.signals.Load(), err)
+			}
+			if action != wsman.ActionDisconnect && (!c.IsConnected() || f.deletes.Load() != 0) {
+				t.Fatal("command fault retired the pool")
+			}
+		})
+	}
+}
+
+func TestHostReplyFaultStopsOnce(t *testing.T) {
+	f := &faultPeer{action: wsman.ActionSend, shell: uuid.New()}
+	f.t, f.poolID, f.started = t, uuid.New(), make(chan struct{})
+	call, err := host.EncodeRemoteHostCall(&host.RemoteHostCall{CallID: 1, MethodID: host.MethodIDGetName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := make(chan string, 1)
+	c := fixtureWSMan(t, func(ctx context.Context, body string) (string, error) {
+		switch {
+		case strings.Contains(body, wsman.ActionReceive) && strings.Contains(body, wsmanCommandIDAttribute):
+			select {
+			case reply := <-prompt:
+				return reply, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		case strings.Contains(body, wsman.ActionSend):
+			if !strings.Contains(body, `Name="pr"`) {
+				t.Error("host response sent on wrong stream")
+			}
+			f.sends.Add(1)
+		}
+		return f.respond(ctx, body)
+	})
+	attachStreamFixture(t, c, f.poolID, f.shell)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sr, err := c.ExecuteStreamWithInput(ctx, "example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt <- wireReceiveReply("server-id", psrpRecord(t, f.poolID, sr.pipeline.ID(), messages.MessageTypePipelineHostCall, string(call)))
+	// Core requests one stop and the transport releases the command once.
+	if err := sr.Wait(); !wsman.IsFault(err) || f.sends.Load() != 1 || f.signals.Load() != 2 || !c.IsConnected() {
+		t.Fatalf("sends=%d, signals=%d, err=%v", f.sends.Load(), f.signals.Load(), err)
+	}
+}
+
+func (f *faultPeer) disconnect(ctx context.Context, c *Client) {
+	f.t.Helper()
+	select {
+	case <-f.started:
+	case <-ctx.Done():
+		f.t.Fatal(ctx.Err())
+	}
+	if err := c.Disconnect(ctx); !wsman.IsFault(err) {
+		f.t.Fatalf("lost disconnect fault: %v", err)
+	}
+	if c.IsConnected() || c.State() != runspace.StateBroken || f.deletes.Load() != 1 {
+		f.t.Fatalf("pool fault: state=%v, deletes=%d", c.State(), f.deletes.Load())
+	}
+}
+
+func attachStreamFixture(t *testing.T, c *Client, pool, shell uuid.UUID) {
+	t.Helper()
+	state := &SessionState{PoolID: pool.String(), ShellID: shell.String(), Endpoint: c.endpoint, ResourceURI: c.buildResourceURI(), Transport: TransportNameWSMan}
+	reconnectWithSetupContext(t, c, state)
+	t.Cleanup(func() { _ = c.CloseWithStrategy(context.Background(), CloseStrategyForce) })
+}
+
+func TestMalformedDisconnectDoesNotDeleteShell(t *testing.T) {
+	for _, reply := range []string{
+		"<s:Fault/>",
+		"<s:Fault><Code><Value>Receiver</Value></Code></s:Fault>",
+		"<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code></s:Fault>",
+		strings.Replace(soapFaultReply, "s:Receiver", " ", 1),
+		strings.Replace(soapFaultReply, "s:Receiver", "s:Unknown", 1),
+		strings.Replace(soapFaultReply, "s:Reason", "Reason", 2),
+	} {
+		f := &streamWSManFixture{t: t, poolID: uuid.New()}
+		c := fixtureWSMan(t, func(ctx context.Context, body string) (string, error) {
+			if strings.Contains(body, wsman.ActionDisconnect) {
+				return reply, nil
+			}
+			if strings.Contains(body, wsman.ActionDelete) {
+				t.Fatal("deleted shell after malformed disconnect")
+			}
+			return f.handle(ctx, body)
+		})
+		attachStreamFixture(t, c, f.poolID, uuid.New())
+		if err := c.Disconnect(t.Context()); err == nil || wsman.IsFault(err) || !c.IsConnected() {
+			t.Fatalf("unsafe handling of malformed fault: %v", err)
+		}
 	}
 }
 

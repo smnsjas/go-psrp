@@ -1,6 +1,7 @@
 package wsman
 
 import (
+	"cmp"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -26,6 +27,10 @@ type Fault struct {
 
 	// Message is the WSMan fault message.
 	Message string
+
+	// Detail is the WS-Management FaultDetail URI, when supplied.
+	// Like Message it is not included in the error string.
+	Detail string
 }
 
 // Error implements the error interface.
@@ -110,32 +115,61 @@ func CheckFault(data []byte) error {
 
 func decodeFault(d *xml.Decoder, start *xml.StartElement) (*Fault, error) {
 	var wire struct {
-		Code struct {
-			Value   string `xml:"Value"`
+		Code []struct {
+			Value   []string `xml:"http://www.w3.org/2003/05/soap-envelope Value"`
 			Subcode struct {
 				Value string `xml:"Value"`
 			} `xml:"Subcode"`
-		} `xml:"Code"`
-		Reason struct {
-			Text string `xml:"Text"`
-		} `xml:"Reason"`
+		} `xml:"http://www.w3.org/2003/05/soap-envelope Code"`
+		Reason []struct {
+			Text []string `xml:"http://www.w3.org/2003/05/soap-envelope Text"`
+		} `xml:"http://www.w3.org/2003/05/soap-envelope Reason"`
 		Detail struct {
-			WSManFault struct {
+			FaultDetail string `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd FaultDetail"`
+			WSManFault  struct {
+				XMLName xml.Name
 				Code    int    `xml:"Code,attr"`
 				Machine string `xml:"Machine,attr"`
-				Message string `xml:"Message"`
+				Message struct {
+					Text     string `xml:",chardata"`
+					Provider string `xml:"ProviderFault>WSManFault>Message"`
+				} `xml:"Message"`
 			} `xml:"WSManFault"`
 		} `xml:"Detail"`
 	}
 	if err := d.DecodeElement(&wire, start); err != nil {
 		return nil, err
 	}
-	return &Fault{
-		Code:      wire.Code.Value,
-		Subcode:   wire.Code.Subcode.Value,
-		Reason:    wire.Reason.Text,
-		WSManCode: wire.Detail.WSManFault.Code,
-		Machine:   wire.Detail.WSManFault.Machine,
-		Message:   wire.Detail.WSManFault.Message,
-	}, nil
+	// A fault can trigger teardown of a live session. Check its required
+	// elements and the top-level code before classifying it (SOAP 1.2 §5.4).
+	if len(wire.Code) != 1 || len(wire.Code[0].Value) != 1 {
+		return nil, errors.New("expected one SOAP fault code")
+	}
+	code := strings.TrimSpace(wire.Code[0].Value[0])
+	local := code
+	if prefix, name, ok := strings.Cut(code, ":"); ok && prefix != "" {
+		local = name
+	}
+	switch local {
+	case "Sender", "Receiver", "VersionMismatch", "MustUnderstand", "DataEncodingUnknown":
+	default:
+		return nil, errors.New("unknown SOAP fault code")
+	}
+	if len(wire.Reason) != 1 || len(wire.Reason[0].Text) == 0 {
+		return nil, errors.New("expected a SOAP fault reason")
+	}
+	fault := &Fault{
+		Code:    code,
+		Subcode: wire.Code[0].Subcode.Value,
+		Reason:  wire.Reason[0].Text[0],
+		Detail:  strings.TrimSpace(wire.Detail.FaultDetail),
+	}
+	// Keep the outer code for classification even if the provider reports
+	// a more specific message in a nested WSManFault (MS-WSMV 2.2.4.43).
+	w := wire.Detail.WSManFault
+	if w.XMLName.Space == "http://schemas.microsoft.com/wbem/wsman/1/wsmanfault" || w.XMLName.Space == NsWsmanMicrosoft {
+		fault.WSManCode, fault.Machine = w.Code, w.Machine
+		fault.Message = cmp.Or(strings.TrimSpace(w.Message.Text), strings.TrimSpace(w.Message.Provider))
+	}
+	return fault, nil
 }

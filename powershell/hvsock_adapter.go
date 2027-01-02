@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,7 +33,7 @@ type hvOutOfProcAdapter struct {
 
 func newHvOutOfProcAdapter(socket net.Conn, opts hvsock.Options, packetLimit int) *hvOutOfProcAdapter {
 	ctx, cancel := context.WithCancel(context.Background())
-	frame := &hvPacketReadWriter{r: socket, w: socket}
+	frame := &hvPacketReader{r: socket}
 	tr := outofproc.NewTransportWithReadInterrupt(frame, hvSocketWriter{socket}, socket.Close)
 	core := outofproc.NewAdapterWithContext(ctx, tr, uuid.Nil)
 	core.SetPendingPacketLimit(packetLimit)
@@ -121,15 +120,10 @@ func (a *hvOutOfProcAdapter) finishPipeline(ctx context.Context, p *pipeline.Pip
 }
 
 func (a *hvOutOfProcAdapter) stopFailedPipeline(ctx context.Context, p *pipeline.Pipeline, active func() bool) error {
-	if p.State() != pipeline.StateFailed || a.ctx.Err() != nil || !active() {
+	if !p.NeedsRemoteStop() || a.ctx.Err() != nil || !active() {
 		return nil
 	}
-	if err := p.Wait(); err != nil {
-		text := err.Error()
-		if text == "pipeline failed on server" || strings.HasPrefix(text, "pipeline failed: ") {
-			return nil
-		}
-	}
+
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), hvStopTimeout)
 	defer cancel()
 	return a.signalAndWait(cleanup, p.ID(), active)

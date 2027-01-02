@@ -54,19 +54,30 @@ func validateState(s *SessionState) (map[string]*asyncJob, error) {
 func (s *SessionState) validateTransport() error {
 	switch s.Transport {
 	case TransportNameWSMan:
-		if _, err := parseID(s.ShellID); err != nil || s.Endpoint == "" || s.ResourceURI == "" || len(s.OutputIDs) > 0 || s.VMID != "" || s.ServiceID != "" {
-			return errors.New("incomplete or mixed WSMan state")
-		}
-		_, err := endpointURL(s.Endpoint, Config{})
-		return err
+		return s.validateWSManState()
 	case TransportNameHvSocket:
-		if _, err := parseID(s.VMID); err != nil || len(s.CommandIDs) > 0 || s.ShellID != "" || s.Endpoint != "" || s.ResourceURI != "" {
+		if _, err := parseID(s.VMID); err != nil || len(s.CommandIDs) > 0 || s.ShellID != "" || s.Locale != "" || s.DataLocale != "" || s.Endpoint != "" || s.ResourceURI != "" {
 			return errors.New("invalid or mixed Hyper-V state")
 		}
 		return nil
 	default:
 		return errors.New("unknown session transport")
 	}
+}
+
+func (s *SessionState) validateWSManState() error {
+	if _, err := parseID(s.ShellID); err != nil || s.Endpoint == "" || s.ResourceURI == "" || len(s.OutputIDs) > 0 || s.VMID != "" || s.ServiceID != "" {
+		return errors.New("incomplete or mixed WSMan state")
+	}
+	if (s.Locale == "") != (s.DataLocale == "") {
+		return errors.New("incomplete WSMan shell locales")
+	}
+	opts := wsman.RequestOptions{Locale: s.Locale, DataLocale: s.DataLocale}
+	if err := opts.Validate(); err != nil {
+		return err
+	}
+	_, err := endpointURL(s.Endpoint, Config{})
+	return err
 }
 
 func (s *SessionState) recoveryJobs() (map[string]*asyncJob, error) {
@@ -116,6 +127,13 @@ func (c *Client) ReconnectSession(ctx context.Context, s *SessionState) error {
 		}
 	} else if s.Endpoint != c.endpoint || s.ResourceURI != c.buildResourceURI() {
 		return errors.New("WSMan target mismatch")
+	} else if s.Locale != "" {
+		// Older files did not record the shell's language settings. When
+		// known, MS-WSMV 3.1.4.5.2 requires both to survive a new client.
+		locale, data := c.config.WSManOptions.ShellLocales()
+		if !strings.EqualFold(locale, s.Locale) || !strings.EqualFold(data, s.DataLocale) {
+			return errors.New("WSMan shell locale mismatch")
+		}
 	}
 	id, _ := parseID(s.PoolID)
 	counter := uint64(s.MessageID) // #nosec G115 -- validateState rejects negative counters
@@ -139,6 +157,7 @@ func (c *Client) snapshotState() (*SessionState, error) {
 		s.VMID, s.ServiceID = c.config.VMID, c.config.ConfigurationName
 	} else {
 		s.Endpoint, s.ResourceURI = c.endpoint, c.buildResourceURI()
+		s.Locale, s.DataLocale = c.config.WSManOptions.ShellLocales()
 		if c.backend != nil {
 			s.ShellID = c.backend.ShellID()
 		}

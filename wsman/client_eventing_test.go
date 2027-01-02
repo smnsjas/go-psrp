@@ -2,6 +2,7 @@ package wsman
 
 import (
 	"context"
+	"encoding/xml"
 	"io"
 	"math"
 	"net/http"
@@ -38,6 +39,24 @@ func TestClient_Subscribe(t *testing.T) {
 			if strings.Contains(bodyStr, "WSMAN_CMDSHELL_OPTION_KEEPALIVE") {
 				t.Error("unexpected shell Receive option on Subscribe")
 			}
+			var request struct {
+				Resource  string    `xml:"Header>ResourceURI"`
+				Options   *struct{} `xml:"Header>OptionSet"`
+				Subscribe struct {
+					Delivery struct {
+						Mode     string    `xml:"Mode,attr"`
+						NotifyTo *struct{} `xml:"NotifyTo"`
+					} `xml:"http://schemas.xmlsoap.org/ws/2004/08/eventing Delivery"`
+					Filter Filter `xml:"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd Filter"`
+				} `xml:"Body>Subscribe"`
+			}
+			if err := xml.Unmarshal(body, &request); err != nil {
+				return nil, err
+			}
+			if request.Resource != "http://resource" || request.Options != nil || request.Subscribe.Delivery.Mode != DeliveryModePull ||
+				request.Subscribe.Delivery.NotifyTo != nil || request.Subscribe.Filter.Dialect != "http://schemas.microsoft.com/wbem/wsman/1/WQL" {
+				t.Errorf("unexpected WMI pull subscription: %+v", request)
+			}
 
 			// Return Success Response
 			respXML := `
@@ -53,7 +72,7 @@ func TestClient_Subscribe(t *testing.T) {
           <w:Identifier xmlns:w="http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd">uuid:1234-5678</w:Identifier>
         </a:ReferenceParameters>
       </wse:SubscriptionManager>
-      <wse:EnumerationContext>ctx-7890</wse:EnumerationContext>
+      <n:EnumerationContext xmlns:n="http://schemas.xmlsoap.org/ws/2004/09/enumeration">ctx-7890</n:EnumerationContext>
       <wse:Expires>PT10M</wse:Expires>
     </wse:SubscribeResponse>
   </s:Body>
@@ -80,6 +99,30 @@ func TestClient_Subscribe(t *testing.T) {
 	}
 	if sub.EnumerationContext != "ctx-7890" {
 		t.Errorf("Expected enum context 'ctx-7890', got %s", sub.EnumerationContext)
+	}
+}
+
+func TestEventResponseNamespaces(t *testing.T) {
+	const good = `<e:SubscribeResponse><e:SubscriptionManager><a:Address>urn:manager</a:Address></e:SubscriptionManager>
+		<n:EnumerationContext>ctx</n:EnumerationContext></e:SubscribeResponse>`
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	var response string
+	tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+		_ = req.Body.Close()
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+	}}
+	for _, ns := range []string{NsEventing, NsAddressing, NsEnumeration} {
+		response = `<Envelope xmlns="` + NsSoap + `" xmlns:e="` + NsEventing + `" xmlns:a="` + NsAddressing + `" xmlns:n="` + NsEnumeration + `">
+			<Body>` + good + `</Body></Envelope>`
+		response = strings.Replace(response, ns, "urn:unrelated", 1)
+		if sub, err := c.Subscribe(t.Context(), "urn:source", "SELECT *"); err == nil || sub != nil {
+			t.Errorf("accepted unrelated namespace for %s", ns)
+		}
+	}
+	response = shellAck(ActionPullResponse, `<PullResponse xmlns="urn:wrong"/>`)
+	if result, err := c.Pull(t.Context(), "urn:source", "ctx", 1); err == nil || result != nil {
+		t.Fatal("accepted foreign PullResponse")
 	}
 }
 

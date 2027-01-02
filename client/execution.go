@@ -12,9 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/powershell"
-	"github.com/smnsjas/go-psrpcore/fragments"
 	"github.com/smnsjas/go-psrpcore/messages"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
@@ -218,56 +216,16 @@ func (c *Client) startPipeline(ctx context.Context, script string) (*pipeline.Pi
 	return pl, reader, cleanup, nil
 }
 
-// Each WSMan command is an independent ordered fragment stream.
+// Core owns PSRP framing and routing. The client decides whether a failed
+// transport needs repair and classifies the remote command's outcome.
 func (c *Client) runPipelineReceive(ctx context.Context, reader io.Reader, pl *pipeline.Pipeline, pool *runspace.Pool) {
-	assembler := fragments.NewOrderedAssembler(c.config.MaxMessageBytes)
-	for {
+	if err := pool.ReceivePipeline(ctx, reader, pl); err != nil {
+		c.reportTransportFailure(ctx, pool, err)
 		if ctx.Err() != nil {
-			pl.Fail(ctx.Err())
-			return
+			err = ctx.Err()
 		}
-		if pl.Context().Err() != nil {
-			return
-		}
-		f, err := fragments.Read(reader)
-		if err != nil {
-			c.reportTransportFailure(ctx, pool, err)
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			} else if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			pl.Fail(fmt.Errorf("%w: receive pipeline %s: %w", ErrOutcomeUnknown, pl.ID(), err))
-			return
-		}
-		complete, data, err := assembler.Add(f)
-		f.Release()
-		if err != nil {
-			pl.Fail(fmt.Errorf("assemble PSRP message: %w", err))
-			return
-		}
-		if !complete {
-			continue
-		}
-		if err := dispatchPipelineMessage(pl, pool, data); err != nil {
-			pl.Fail(err)
-			return
-		}
+		pl.Fail(fmt.Errorf("%w: receive pipeline %s: %w", ErrOutcomeUnknown, pl.ID(), err))
 	}
-}
-
-func dispatchPipelineMessage(pl *pipeline.Pipeline, pool *runspace.Pool, data []byte) error {
-	msg, err := messages.Decode(data)
-	if err != nil {
-		return fmt.Errorf("decode PSRP message: %w", err)
-	}
-	if msg.Destination != messages.DestinationClient || msg.PipelineID != pl.ID() || (msg.RunspaceID != uuid.Nil && pool != nil && msg.RunspaceID != pool.ID()) {
-		return fmt.Errorf("unexpected PSRP destination for pipeline %s", pl.ID())
-	}
-	if err := pl.HandleMessage(msg); err != nil {
-		return fmt.Errorf("handle PSRP message: %w", err)
-	}
-	return nil
 }
 
 // A broken connection can leave a WSMan pool nominally Opened. Report only

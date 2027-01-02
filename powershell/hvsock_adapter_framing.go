@@ -11,9 +11,8 @@ import (
 
 // The guest can omit newlines between consecutive OutOfProc packets. Present
 // complete XML packets to the shared transport with one newline after each.
-type hvPacketReadWriter struct {
+type hvPacketReader struct {
 	r          io.Reader
-	w          io.Writer
 	buf        bytes.Buffer
 	carry      []byte
 	pendingErr error
@@ -24,7 +23,7 @@ const maxHvPacketBytes = 1 << 20
 
 var hvTrace = os.Getenv("PSRP_HV_TRACE") != ""
 
-func (n *hvPacketReadWriter) Read(p []byte) (int, error) {
+func (n *hvPacketReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -51,23 +50,9 @@ func (n *hvPacketReadWriter) Read(p []byte) (int, error) {
 	return n.buf.Read(p)
 }
 
-func (n *hvPacketReadWriter) Write(p []byte) (int, error) {
-	nn, err := n.w.Write(p)
-	if nn > 0 && nn < len(p) {
-		// A partial frame has no recovery boundary on this stream.
-		if socket, ok := n.w.(io.Closer); ok {
-			_ = socket.Close()
-		}
-	}
-	if err == nil && nn != len(p) {
-		err = io.ErrShortWrite
-	}
-	return nn, err
-}
-
 // frame preserves incomplete XML verbatim across socket reads. Only whitespace
 // between packets may be discarded, never a space between attributes.
-func (n *hvPacketReadWriter) frame(chunk []byte) error {
+func (n *hvPacketReader) frame(chunk []byte) error {
 	const remoteError = "__HyperVSocketError__"
 	// A marker can straddle two reads. Retain enough overlap for the longest
 	// marker so a fragmented packet doesn't require rescanning its entire body.

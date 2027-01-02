@@ -6,6 +6,7 @@ run:
 linters:
   default: standard
   enable:
+    - depguard
     - gosec
     - gocyclo
     - misspell
@@ -14,6 +15,13 @@ linters:
     - unconvert
 
   settings:
+    depguard:
+      rules:
+        transport-boundary:
+          files: ["$all", "!$test"]
+          deny:
+            - pkg: github.com/smnsjas/go-psrpcore/fragments
+              desc: Use runspace.Pool for PSRP framing and command stream validation.
     gocyclo:
       min-complexity: 15
     dupl:

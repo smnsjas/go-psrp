@@ -39,17 +39,12 @@ func (c *Client) disconnected(ctx context.Context) ([]wsman.EnumerateShell, erro
 	if backend != nil {
 		self = backend.ShellID()
 	}
-	seen := make(map[string]bool, len(shells))
 	var candidates []wsman.EnumerateShell
 	for _, sh := range shells {
-		id := strings.ToUpper(strings.TrimSpace(sh.ShellID))
+		id := strings.TrimSpace(sh.ShellID)
 		if _, err := parseID(sh.ShellID); err != nil {
 			continue
 		}
-		if seen[id] {
-			return nil, errors.New("ambiguous shell enumeration: duplicate shell ID")
-		}
-		seen[id] = true
 		if strings.EqualFold(id, self) || !strings.EqualFold(strings.TrimSpace(sh.State), "Disconnected") || !strings.EqualFold(sh.ResourceURI, uri) {
 			continue
 		}

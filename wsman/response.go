@@ -64,9 +64,9 @@ type responseHeader struct {
 	} `xml:"http://schemas.xmlsoap.org/ws/2004/08/addressing RelatesTo"`
 }
 
-// Some endpoints omit addressing headers. Check explicit replies, including
-// faults, before interpreting a response as the result of this request.
-func (h *responseHeader) validate(req *Header, fault bool) error {
+// Check explicit replies, including faults, before interpreting a response
+// as the result of this request.
+func (h *responseHeader) validate(req *Header, body *responseBody) error {
 	for _, rel := range h.RelatesTo {
 		// WS-Addressing 2004/08 defaults RelationshipType to wsa:Reply.
 		kind := strings.TrimSpace(rel.Relationship)
@@ -81,7 +81,23 @@ func (h *responseHeader) validate(req *Header, fault bool) error {
 		return errors.New("duplicate WS-Addressing Action")
 	}
 	// Faults have their own action URIs.
-	if !fault && len(h.Actions) == 1 {
+	if body.fault != nil {
+		return nil
+	}
+	// These responses have no required body element to identify the operation.
+	// Only Delete permits optional resource data (MS-WSMV 2.2.2.3, 3.1.4.15–16).
+	switch req.Action.Value {
+	case ActionDisconnect, ActionReconnect:
+		if body.hasPayload {
+			return errors.New("unexpected payload in shell acknowledgment")
+		}
+		fallthrough
+	case ActionDelete:
+		if len(h.Actions) == 0 {
+			return errors.New("missing WS-Addressing Action in shell acknowledgment")
+		}
+	}
+	if len(h.Actions) == 1 {
 		action, ok := strings.CutSuffix(strings.TrimSpace(h.Actions[0]), "Response")
 		if !ok || action != req.Action.Value {
 			return errors.New("WS-Addressing Action does not match the request")
@@ -91,7 +107,7 @@ func (h *responseHeader) validate(req *Header, fault bool) error {
 }
 
 func decodeSOAPResponse(data []byte, req *Header, expected xml.Name, out any) (*Fault, error) {
-	if len(bytes.TrimSpace(data)) == 0 && out == nil {
+	if (req == nil || req.Action.Value == ActionUnsubscribe) && len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
 	env := struct {
@@ -110,7 +126,7 @@ func decodeSOAPResponse(data []byte, req *Header, expected xml.Name, out any) (*
 		return nil, err
 	}
 	if req != nil {
-		if err := env.Header.validate(req, env.Body.fault != nil); err != nil {
+		if err := env.Header.validate(req, env.Body); err != nil {
 			return nil, err
 		}
 	}
@@ -145,16 +161,12 @@ func checkEnvelopeEnd(d *xml.Decoder) error {
 }
 
 type responseBody struct {
-	expected xml.Name
-	out      any
-	fault    *Fault
-	decoded  bool
-	matched  bool
-}
-
-func (b *responseBody) matches(name xml.Name) bool {
-	return b.out != nil && name.Local == b.expected.Local &&
-		(b.expected.Space == "" || name.Space == b.expected.Space)
+	expected   xml.Name
+	out        any
+	fault      *Fault
+	decoded    bool
+	matched    bool
+	hasPayload bool
 }
 
 func (b *responseBody) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
@@ -162,7 +174,6 @@ func (b *responseBody) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
 		return errors.New("duplicate SOAP response body")
 	}
 	b.decoded = true
-	hasPayload := false
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -170,29 +181,37 @@ func (b *responseBody) UnmarshalXML(d *xml.Decoder, _ xml.StartElement) error {
 		}
 		switch elem := token.(type) {
 		case xml.StartElement:
-			// SOAP 1.2 section 5.4 requires a Fault to be the only body child.
-			isFault := elem.Name == (xml.Name{Space: NsSoap, Local: "Fault"})
-			if b.fault != nil || (isFault && hasPayload) {
-				return errors.New("SOAP fault must be the only body element")
-			}
-			hasPayload = true
-			switch {
-			case isFault:
-				b.fault, err = decodeFault(d, &elem)
-			case b.matches(elem.Name):
-				if b.matched {
-					return fmt.Errorf("duplicate SOAP %s response", elem.Name.Local)
-				}
-				b.matched = true
-				err = d.DecodeElement(b.out, &elem)
-			default:
-				err = d.Skip()
-			}
-			if err != nil {
+			if err := b.decodeChild(d, &elem); err != nil {
 				return err
+			}
+		case xml.CharData:
+			if len(bytes.TrimSpace(elem)) != 0 {
+				return errors.New("unexpected text in SOAP response body")
 			}
 		case xml.EndElement:
 			return nil
 		}
 	}
+}
+
+func (b *responseBody) decodeChild(d *xml.Decoder, elem *xml.StartElement) error {
+	// SOAP 1.2 section 5.4 requires a Fault to be the only body child.
+	isFault := elem.Name == (xml.Name{Space: NsSoap, Local: "Fault"})
+	if b.fault != nil || (isFault && b.hasPayload) {
+		return errors.New("SOAP fault must be the only body element")
+	}
+	b.hasPayload = true
+	if isFault {
+		var err error
+		b.fault, err = decodeFault(d, elem)
+		return err
+	}
+	if b.out == nil || elem.Name != b.expected {
+		return d.Skip()
+	}
+	if b.matched {
+		return fmt.Errorf("duplicate SOAP %s response", elem.Name.Local)
+	}
+	b.matched = true
+	return d.DecodeElement(b.out, elem)
 }

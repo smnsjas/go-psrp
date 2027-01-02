@@ -476,6 +476,8 @@ type SessionState struct {
 	// WSMan specific
 	Endpoint    string            `json:"endpoint,omitempty"`
 	ResourceURI string            `json:"resource_uri,omitempty"`
+	Locale      string            `json:"locale,omitempty"`
+	DataLocale  string            `json:"data_locale,omitempty"`
 	CommandIDs  map[string]string `json:"command_ids,omitempty"`
 	ShellID     string            `json:"shell_id,omitempty"`
 
@@ -648,7 +650,7 @@ func (c *Client) Connect(ctx context.Context) error {
 func (c *Client) IsConnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closed && ((c.connected && !c.needsRepair) || c.winrsReady)
+	return !c.closed && (c.connectionHealthyLocked() || c.winrsReady)
 }
 
 // State returns the current connection state of the underlying RunspacePool.
