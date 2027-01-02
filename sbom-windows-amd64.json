@@ -143,6 +143,26 @@
       "version": "v1.6.0"
     },
     {
+      "bom-ref": "pkg:golang/github.com/icholy/digest@v1.2.1?type=module",
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/icholy/digest"
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d41d4a35a3d50302d6fc0fb1710a58a649e8e088dfe84dfff15048bf58d41993"
+        }
+      ],
+      "name": "github.com/icholy/digest",
+      "purl": "pkg:golang/github.com/icholy/digest@v1.2.1?goarch=amd64&goos=windows&type=module",
+      "scope": "required",
+      "type": "library",
+      "version": "v1.2.1"
+    },
+    {
       "bom-ref": "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
       "externalReferences": [
         {
@@ -233,6 +253,7 @@
         "pkg:golang/github.com/alexbrainman/sspi@v0.0.0-20250919150558-7d374ff0d59e?type=module",
         "pkg:golang/github.com/go-krb5/krb5@v0.1.1-0.20261229035553-41926696f055?type=module",
         "pkg:golang/github.com/google/uuid@v1.6.0?type=module",
+        "pkg:golang/github.com/icholy/digest@v1.2.1?type=module",
         "pkg:golang/github.com/smnsjas/go-ntlm-cbt@v0.0.0-20260108200318-21a2243a4ddc?type=module",
         "pkg:golang/github.com/smnsjas/go-psrpcore@v0.2.1-0.20270102043916-3c553b889853?type=module",
         "pkg:golang/golang.org/x/sys@v0.51.0?type=module",
@@ -275,6 +296,9 @@
     },
     {
       "ref": "pkg:golang/github.com/google/uuid@v1.6.0?type=module"
+    },
+    {
+      "ref": "pkg:golang/github.com/icholy/digest@v1.2.1?type=module"
     },
     {
       "dependsOn": [

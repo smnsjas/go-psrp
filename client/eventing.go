@@ -69,14 +69,14 @@ type SubscribeOptions struct {
 	OverflowPolicy EventOverflowPolicy // Defaults to EventOverflowDropNewest.
 }
 
-// Validate checks the subscription options without changing them or contacting a server.
+// Validate checks the subscription options with the default network delay.
 func (opt SubscribeOptions) Validate() error {
-	return opt.normalize()
+	return opt.normalize(wsman.RequestOptions{})
 }
 
-func (opt *SubscribeOptions) normalize() error {
+func (opt *SubscribeOptions) normalize(requests wsman.RequestOptions) error {
 	const maxBuffer = 1 << 16
-	if err := opt.PullOptions.Validate(); err != nil {
+	if err := requests.ValidatePull(opt.PullOptions); err != nil {
 		return err
 	}
 	if len(opt.ResourceURI) > 2048 {
@@ -108,7 +108,7 @@ func (c *Client) Subscribe(ctx context.Context, query string, opts ...SubscribeO
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
-	if err := opt.normalize(); err != nil {
+	if err := opt.normalize(c.config.WSManOptions); err != nil {
 		return nil, err
 	}
 

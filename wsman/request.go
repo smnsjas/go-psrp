@@ -14,11 +14,14 @@ import (
 
 // MS-WSMV 3.2.2 bounds the entire operation timer, including network delay.
 const (
-	networkDelay        = 5 * time.Second
-	maxOperationTimeout = math.MaxUint32*time.Millisecond - networkDelay
+	maxClientTimer          = math.MaxUint32 * time.Millisecond
+	defaultNetworkDelay     = 5 * time.Second
+	defaultOperationTimeout = time.Minute
+	defaultReceiveTimeout   = time.Second
+	defaultPullTimeout      = 20 * time.Second
 )
 
-// RequestOptions controls SOAP request headers. The zero value preserves
+// RequestOptions controls SOAP headers and client timers. The zero value preserves
 // the WinRM defaults. HTTP and context deadlines are independent upper bounds.
 type RequestOptions struct {
 	// Locale is the language requested for messages. DataLocale controls
@@ -30,6 +33,10 @@ type RequestOptions struct {
 	// ReceiveTimeout controls a single Receive poll (default one second).
 	// An empty poll does not end the command.
 	ReceiveTimeout time.Duration
+	// NetworkDelay adds a client-side allowance to each operation timeout.
+	// Zero selects 5 seconds. Other values must be whole milliseconds, at
+	// least 500 ms. The combined timer must fit in 4,294,967,295 ms.
+	NetworkDelay time.Duration
 }
 
 var languageTag = regexp.MustCompile(`^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$`)
@@ -44,8 +51,24 @@ func (o RequestOptions) Validate() error {
 	if o.OperationTimeout < 0 || o.ReceiveTimeout < 0 {
 		return errors.New("WSMan operation and receive timeouts must be nonnegative")
 	}
-	if o.OperationTimeout > maxOperationTimeout || o.ReceiveTimeout > maxOperationTimeout {
-		return errors.New("WSMan operation or receive timeout exceeds the client timer limit")
+	// The client must also be able to issue a default enumeration Pull.
+	operation := cmp.Or(o.OperationTimeout, defaultOperationTimeout)
+	receive := cmp.Or(o.ReceiveTimeout, defaultReceiveTimeout)
+	return o.validateTimer(max(operation, receive, defaultPullTimeout))
+}
+
+func (o RequestOptions) networkDelay() time.Duration {
+	return cmp.Or(o.NetworkDelay, defaultNetworkDelay)
+}
+
+func (o RequestOptions) validateTimer(timeout time.Duration) error {
+	delay := o.networkDelay()
+	if delay < 500*time.Millisecond || delay > maxClientTimer || delay%time.Millisecond != 0 {
+		return errors.New("WSMan network delay must be 500 to 4294967295 whole milliseconds")
+	}
+	// Check before adding so even an arbitrary time.Duration cannot overflow.
+	if timeout > maxClientTimer-delay {
+		return errors.New("WSMan operation timeout plus network delay exceeds the client timer limit")
 	}
 	return nil
 }
@@ -110,11 +133,11 @@ func (c *Client) newRequest(action string) *request {
 	// budgets for polling so an idle server releases each request sooner.
 	switch action {
 	case ActionReceive:
-		req.setTimeout(cmp.Or(c.options.ReceiveTimeout, time.Second))
+		req.setTimeout(cmp.Or(c.options.ReceiveTimeout, defaultReceiveTimeout))
 	case ActionPull:
-		req.setTimeout(20 * time.Second)
+		req.setTimeout(defaultPullTimeout)
 	default:
-		req.setTimeout(cmp.Or(c.options.OperationTimeout, time.Minute))
+		req.setTimeout(cmp.Or(c.options.OperationTimeout, defaultOperationTimeout))
 	}
 	return req
 }
