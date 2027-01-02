@@ -386,10 +386,7 @@ func (c *Client) sendStreamBatch(ctx context.Context, epr *EndpointReference,
 	body = append(body, "\n</rsp:Send>"...)
 	env.WithBody(body)
 	var resp struct {
-		Desired []struct {
-			Name      string `xml:"Name,attr"`
-			CommandID string `xml:"CommandId,attr"`
-		} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell DesiredStream"`
+		Desired []streamBlock `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell DesiredStream"`
 	}
 	if err := c.receiveEnvelope(ctx, env, xml.Name{Space: NsShell, Local: "SendResponse"}, &resp); err != nil {
 		return fmt.Errorf("send: %w", err)
@@ -688,13 +685,35 @@ func (r commandResponse) id() (string, bool) {
 	return r.CommandIDs[0], true
 }
 
+// SendResponse and ReceiveResponse share StreamType (MS-WSMV 2.2.4.40).
+// End and EndUnit delimit data, never command completion. Accept End on a
+// shell reply for compatibility with the example in section 4.8.4.
+type streamBlock struct {
+	Name      string       `xml:"Name,attr"`
+	CommandID string       `xml:"CommandId,attr"`
+	End       streamMarker `xml:"End,attr"`
+	EndUnit   streamMarker `xml:"EndUnit,attr"`
+	Content   []byte       `xml:",chardata"`
+}
+
+type streamMarker bool
+
+// XML Schema booleans have a narrower spelling than Go's strconv.ParseBool.
+func (m *streamMarker) UnmarshalXMLAttr(attr xml.Attr) error {
+	switch strings.Trim(attr.Value, " \t\r\n") {
+	case xmlTrue, "1":
+		*m = true
+	case "false", "0":
+		*m = false
+	default:
+		return fmt.Errorf("invalid stream %s marker", attr.Name.Local)
+	}
+	return nil
+}
+
 type receiveResponse struct {
-	Streams []struct {
-		Name      string `xml:"Name,attr"`
-		CommandID string `xml:"CommandId,attr"`
-		Content   []byte `xml:",chardata"`
-	} `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Stream"`
-	States []struct {
+	Streams []streamBlock `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell Stream"`
+	States  []struct {
 		CommandID string   `xml:"CommandId,attr"`
 		State     string   `xml:"State,attr"`
 		ExitCodes []string `xml:"http://schemas.microsoft.com/wbem/wsman/1/windows/shell ExitCode"`

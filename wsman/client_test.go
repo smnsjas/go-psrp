@@ -215,26 +215,47 @@ func TestClient_Send(t *testing.T) {
 }
 
 func TestSendDesiredStream(t *testing.T) {
+	const id, stream = "job", "stdin"
 	const desired = `<DesiredStream Name="stdin" CommandId="job"/>`
 	for _, tc := range []struct {
 		hint  string
 		valid bool
 	}{
+		{"", true},
 		{desired, true},
 		{`<DesiredStream Name="pr"/>`, true},
+		{`<DesiredStream Name="stdin" CommandId="job" End="false" EndUnit="1"/>`, true},
+		{`<DesiredStream Name="stdin" EndUnit="yes"/>`, false},
 		{`<DesiredStream Name="stdin" CommandId="other"/>`, false},
 		{`<DesiredStream/>`, false},
 		{desired + desired, false},
 	} {
 		tr := transport.NewHTTPTransport()
 		tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
-			_ = req.Body.Close()
+			defer func() { _ = req.Body.Close() }()
+			var sent struct {
+				Stream struct {
+					Name      string `xml:"Name,attr"`
+					CommandID string `xml:"CommandId,attr"`
+				} `xml:"Body>Send>Stream"`
+			}
+			if err := xml.NewDecoder(req.Body).Decode(&sent); err != nil {
+				return nil, err
+			}
+			if sent.Stream.Name != stream || sent.Stream.CommandID != id {
+				t.Errorf("input redirected to %+v", sent.Stream)
+			}
 			body := shellAck(ActionSendResponse, `<SendResponse xmlns="`+NsShell+`">`+tc.hint+`</SendResponse>`)
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		}}
 		c := NewClient("https://example.test/wsman", tr)
-		if err := c.Send(t.Context(), dummyEPR(), "job", "stdin", nil); (err == nil) != tc.valid {
+		if err := c.Send(t.Context(), dummyEPR(), id, stream, nil); (err == nil) != tc.valid {
 			t.Errorf("Send(%q) = %v", tc.hint, err)
+		}
+		if tc.valid {
+			if err := c.Send(t.Context(), dummyEPR(), id, stream, []byte("next")); err != nil {
+				t.Errorf("send after hint %q: %v", tc.hint, err)
+			}
 		}
 	}
 }
@@ -439,7 +460,7 @@ func TestClient_Delete(t *testing.T) {
 
 func TestReceiveNoContent(t *testing.T) {
 	const reply = `<Envelope xmlns="http://www.w3.org/2003/05/soap-envelope">
-	<Body><ReceiveResponse xmlns="` + NsShell + `"><Stream Name="stdout">YQ==</Stream></ReceiveResponse></Body></Envelope>`
+	<Body><ReceiveResponse xmlns="` + NsShell + `"><Stream Name="stdout" End="true">YQ==</Stream></ReceiveResponse></Body></Envelope>`
 	for _, tc := range []struct {
 		name, command        string
 		first, second, polls int
@@ -467,7 +488,7 @@ func TestReceiveNoContent(t *testing.T) {
 			client := NewClient(server.URL, transport.NewHTTPTransport())
 			result, err := client.Receive(t.Context(), dummyEPR(), tc.command)
 			if tc.wantData {
-				if err != nil || result == nil || string(result.Stdout) != "a" {
+				if err != nil || result == nil || result.Completed() || string(result.Stdout) != "a" {
 					t.Fatalf("receive = %+v, %v", result, err)
 				}
 			} else if err == nil || result != nil {
@@ -493,6 +514,8 @@ func TestReceiveRejectsInvalidCommand(t *testing.T) {
 		{"unscoped stream", target, `<Stream Name="stdout">YQ==</Stream><CommandState CommandId="expected" State="Running"/>`},
 		{"unscoped state", target, `<Stream Name="stdout" CommandId="expected">YQ==</Stream><CommandState State="Done"/>`},
 		{"empty wrong stream", target, `<Stream Name="stdout" CommandId="other"/>`},
+		{"invalid end", target, `<Stream Name="stdout" CommandId="expected" End="T"/>`},
+		{"invalid unit end", target, `<Stream Name="stdout" CommandId="expected" EndUnit=""/>`},
 		{"no state", target, `<CommandState CommandId="expected"><ExitCode>0</ExitCode></CommandState>`},
 		{"duplicate state", target, `<CommandState CommandId="other" State="Done"/><CommandState CommandId="expected" State="Done"/>`},
 		{"empty exit", target, `<CommandState CommandId="expected" State="Done"><ExitCode/></CommandState>`},
@@ -646,6 +669,8 @@ func TestReceiveCommandState(t *testing.T) {
 	}{
 		{"idle", "", false, false, 0},
 		{"empty stream", `<Stream Name="stdout"/>`, false, false, 0},
+		{"end before done", `<Stream Name="stdout" CommandId="cmd" End="true">YQ==</Stream>`, false, false, 0},
+		{"record marker", `<Stream Name="stdout" CommandId="cmd" Unit="urn:record" EndUnit="1" End="0"/>`, false, false, 0},
 		{"unscoped idle stream", `<Stream Name="stdout">  &#xA;</Stream>`, false, false, 0},
 		{"empty final stream", `<Stream Name="stdout" CommandId="cmd"/><CommandState CommandId="cmd" State="Done"><ExitCode>0</ExitCode></CommandState>`, true, true, 0},
 		{"running", `<CommandState CommandId="cmd" State="` + NsShell + `/CommandState/Running"><ExitCode>0</ExitCode></CommandState>`, false, false, 0},

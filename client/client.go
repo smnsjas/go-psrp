@@ -18,6 +18,7 @@ import (
 	"github.com/smnsjas/go-psrp/powershell"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrp/wsman/transport"
+	"github.com/smnsjas/go-psrpcore/host"
 	"github.com/smnsjas/go-psrpcore/runspace"
 )
 
@@ -168,6 +169,11 @@ func DefaultRetryPolicy() *RetryPolicy {
 
 // Config holds configuration for a PSRP client.
 type Config struct {
+	// Host handles remote host calls. Nil uses the non-interactive core host.
+	// Configure an interactive host only for trusted remote endpoints.
+	// Workers share this host and may invoke it concurrently.
+	Host host.Host
+
 	// MaxOutputBytes bounds the total encoded records collected by Execute and recovery.
 	// Zero selects 64 MiB. Use ExecuteStream to process larger results incrementally.
 	MaxOutputBytes int64
@@ -418,6 +424,9 @@ type Client struct {
 	transport *transport.HTTPTransport
 	// wsman is the underlying WSMan client (for WSMan transport)
 	wsman *wsman.Client
+	// poolReader owns a separate authenticated connection for shell Receive.
+	poolReader   *wsman.Client
+	receiverDone chan struct{}
 
 	lifecycle   sync.Mutex // serializes publication and teardown, independent of the state lock
 	setupCancel context.CancelFunc
@@ -783,6 +792,9 @@ func (c *Client) SetSessionID(sessionID string) {
 	defer c.mu.Unlock()
 	if c.wsman != nil {
 		c.wsman.SetSessionID(sessionID)
+		if c.poolReader != nil {
+			c.poolReader.SetSessionID(sessionID)
+		}
 	}
 }
 

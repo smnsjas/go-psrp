@@ -229,12 +229,34 @@ func New(hostname string, cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	tr := transport.NewHTTPTransport(transport.WithTimeout(cfg.Timeout), transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify), transport.WithProxy(cfg.ProxyURL))
-	tr.Client().Transport = a.Transport(tr.Client().Transport)
-	c.transport = tr
-	c.wsman, err = wsman.NewClientWithOptions(c.endpoint, tr, cfg.WSManOptions)
+	// Connection-oriented authentication serializes requests on a connection.
+	// Give the shell long poll its own security context with the same policy.
+	scheme := a.Name()
+	c.wsman, c.transport, err = newWSManClient(c.endpoint, cfg, a)
 	if err != nil {
 		return nil, err
 	}
+	readerAuth, err := endpointAuth(u.Hostname(), cfg)
+	if err != nil {
+		return nil, errors.Join(err, c.wsman.Close())
+	}
+	c.poolReader, _, err = newWSManClient(c.endpoint, cfg, readerAuth)
+	if err != nil {
+		return nil, errors.Join(err, c.wsman.Close())
+	}
+	if readerAuth.Name() != scheme {
+		return nil, errors.Join(errors.New("inconsistent WSMan authentication providers"), c.poolReader.Close(), c.wsman.Close())
+	}
+	c.poolReader.SetSessionID(c.wsman.SessionID())
 	return c, nil
+}
+
+func newWSManClient(endpoint string, cfg Config, a auth.Authenticator) (*wsman.Client, *transport.HTTPTransport, error) {
+	tr := transport.NewHTTPTransport(transport.WithTimeout(cfg.Timeout), transport.WithInsecureSkipVerify(cfg.InsecureSkipVerify), transport.WithProxy(cfg.ProxyURL))
+	tr.Client().Transport = a.Transport(tr.Client().Transport)
+	wc, err := wsman.NewClientWithOptions(endpoint, tr, cfg.WSManOptions)
+	if err != nil {
+		return nil, nil, errors.Join(err, tr.Close())
+	}
+	return wc, tr, nil
 }

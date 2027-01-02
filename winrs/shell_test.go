@@ -4,16 +4,22 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/smnsjas/go-psrp/wsman"
+	"github.com/smnsjas/go-psrp/wsman/transport"
 )
 
 const (
-	mockShellID   = "test-shell-id"
-	mockCommandID = "server-id"
-	mockOutput    = "test output\n"
+	shellIDSelector = "ShellId"
+	mockShellID     = "test-shell-id"
+	mockCommandID   = "server-id"
+	mockOutput      = "test output\n"
 )
 
 type argumentTransport struct {
@@ -51,7 +57,7 @@ func (m *mockTransport) Create(ctx context.Context, options map[string]string, x
 		return m.createFn(ctx, options, xml)
 	}
 	return &wsman.EndpointReference{
-		Selectors: []wsman.Selector{{Name: "ShellId", Value: mockShellID}},
+		Selectors: []wsman.Selector{{Name: shellIDSelector, Value: mockShellID}},
 	}, nil
 }
 
@@ -309,6 +315,59 @@ func TestRunKeepsPartialOutputAndTerminalError(t *testing.T) {
 	}
 	if err := proc.Wait(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || calls != 1 {
 		t.Fatalf("repeated wait made %d receives and returned %v", calls, err)
+	}
+}
+
+// A Receive timeout is an idle poll. Even when both output streams have
+// ended, only a final command state permits release (MS-WSMV 3.1.4.14).
+func TestRunPollsUntilCommandDone(t *testing.T) {
+	const desired = "stdout stderr"
+	steps := []struct {
+		action, want, reply string
+	}{
+		{wsman.ActionCommand, "cmd.exe", `<r:CommandResponse><r:CommandId>server-id</r:CommandId></r:CommandResponse>`},
+		{wsman.ActionReceive, desired, `<s:Fault><s:Code><s:Value>s:Receiver</s:Value></s:Code>
+			<s:Reason><s:Text xml:lang="en-US">idle</s:Text></s:Reason>
+			<s:Detail><WSManFault xmlns="http://schemas.microsoft.com/wbem/wsman/1/wsmanfault" Code="2150858793"/></s:Detail></s:Fault>`},
+		{wsman.ActionReceive, desired, `<r:ReceiveResponse>
+			<r:Stream Name="stdout" CommandId="server-id" End="true">YQ==</r:Stream>
+			<r:Stream Name="stderr" CommandId="server-id" End="1">Yg==</r:Stream>
+			<r:CommandState CommandId="server-id" State="Pending"/></r:ReceiveResponse>`},
+		{wsman.ActionReceive, desired, `<r:ReceiveResponse><r:CommandState CommandId="server-id" State="Done">
+			<r:ExitCode>7</r:ExitCode></r:CommandState></r:ReceiveResponse>`},
+		{wsman.ActionSignal, wsman.SignalTerminate, `<r:SignalResponse/>`},
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i >= len(steps) {
+			t.Error("unexpected request after Signal")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		step := steps[i]
+		data, err := io.ReadAll(req.Body)
+		body := string(data)
+		if err != nil || !strings.Contains(body, step.action) || !strings.Contains(body, step.want) ||
+			(i > 0 && !strings.Contains(body, `CommandId="server-id"`)) {
+			t.Errorf("unexpected request at step %d: %s (%v)", i, body, err)
+		}
+		if strings.HasPrefix(step.reply, "<s:Fault>") {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="`+wsman.NsSoap+`" xmlns:r="`+wsman.NsShell+`"><s:Body>`+step.reply+`</s:Body></s:Envelope>`)
+	}))
+	defer server.Close()
+	client := wsman.NewClient(server.URL, transport.NewHTTPTransport())
+	defer func() { _ = client.Close() }()
+	epr := &wsman.EndpointReference{ResourceURI: wsman.ResourceURIWinRS, Selectors: []wsman.Selector{{Name: shellIDSelector, Value: mockShellID}}}
+	shell := &Shell{transport: client, epr: epr, gate: make(chan struct{}, 1)}
+	p, err := shell.Run(t.Context(), "cmd.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.ExitCode() != 7 || string(p.Stdout()) != "a" || string(p.Stderr()) != "b" || int(calls.Load()) != len(steps) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q requests=%d", p.ExitCode(), p.Stdout(), p.Stderr(), calls.Load())
 	}
 }
 

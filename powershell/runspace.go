@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/smnsjas/go-psrp/wsman"
 	"github.com/smnsjas/go-psrpcore/pipeline"
 	"github.com/smnsjas/go-psrpcore/runspace"
@@ -44,6 +45,8 @@ type WSManBackend struct {
 	mu sync.RWMutex
 
 	client    PoolClient
+	receiver  PoolClient
+	pool      *runspace.Pool
 	epr       *wsman.EndpointReference
 	opened    bool
 	closed    bool
@@ -63,6 +66,15 @@ func NewWSManBackend(client PoolClient, transport *WSManTransport) *WSManBackend
 	}
 }
 
+// SetPoolReceiver selects a separate connection for shell-level Receive
+// after the handshake. Call before Init or Reattach. A nil receiver uses
+// the original connection for all operations.
+func (b *WSManBackend) SetPoolReceiver(receiver PoolClient) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.receiver = receiver
+}
+
 // SetEPR sets the EndpointReference (used for cloning/worker creation).
 // A missing or ambiguous shell selector clears the current endpoint.
 func (b *WSManBackend) SetEPR(epr *wsman.EndpointReference) {
@@ -73,7 +85,7 @@ func (b *WSManBackend) SetEPR(epr *wsman.EndpointReference) {
 	}
 	b.epr = epr
 	if b.transport != nil {
-		b.transport.Configure(b.client, epr, "")
+		b.transport.Configure(b.commandClient(), epr, "")
 	}
 }
 
@@ -88,6 +100,22 @@ func (b *WSManBackend) SetOpened(opened bool) {
 // The caller holds b.mu.
 func (b *WSManBackend) hasShell() bool {
 	return b.opened && b.epr != nil
+}
+
+// The caller holds b.mu. The server can detach a pool independently of
+// the client's Disconnect request.
+func (b *WSManBackend) detached() bool {
+	return b.pool != nil && b.pool.State() == runspace.StateDisconnected
+}
+
+func (b *WSManBackend) checkShell(epr *wsman.EndpointReference) error {
+	if b.closed || b.epr != epr || b.detached() {
+		return ErrPoolClosed
+	}
+	if !b.hasShell() || b.transport == nil {
+		return ErrPoolNotOpened
+	}
+	return nil
 }
 
 // SetResourceURI sets the WSMan ResourceURI (e.g. for JEA endpoints).
@@ -178,8 +206,15 @@ func (b *WSManBackend) Init(ctx context.Context, pool *runspace.Pool) error {
 		defer cancel()
 		return errors.Join(err, b.client.Delete(cleanup, epr))
 	}
-	b.epr, b.opened = epr, true
+	b.publishShell(pool, epr)
 	return nil
+}
+
+// The handshake owns b.mu and uses the original client, including any
+// startup host replies. Install lifecycle checks only once it succeeds.
+func (b *WSManBackend) publishShell(pool *runspace.Pool, epr *wsman.EndpointReference) {
+	b.pool, b.epr, b.opened = pool, epr, true
+	b.transport.setClient(b.commandClient())
 }
 
 // Close terminates all pipelines and closes the WSMan shell.
@@ -190,8 +225,8 @@ func (b *WSManBackend) Close(ctx context.Context) error {
 	if !b.hasShell() {
 		return ErrPoolNotOpened
 	}
-	if b.closed {
-		return nil // Already closed
+	if b.closed || b.detached() {
+		return nil
 	}
 
 	err := b.client.Delete(ctx, b.epr)
@@ -312,7 +347,7 @@ func (b *WSManBackend) Reattach(ctx context.Context, pool *runspace.Pool, shellI
 		b.transport.Configure(nil, nil, "")
 		return rollback(fmt.Errorf("finish WSMan connect: %w", err))
 	}
-	b.epr, b.opened = epr, true
+	b.publishShell(pool, epr)
 	return nil
 }
 
@@ -321,49 +356,148 @@ func (b *WSManBackend) PreparePipeline(ctx context.Context, p *pipeline.Pipeline
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	if !b.hasShell() {
-		return nil, nil, ErrPoolNotOpened
-	}
-	if b.closed {
-		return nil, nil, ErrPoolClosed
+	if err := b.checkShell(b.epr); err != nil {
+		return nil, nil, err
 	}
 
-	// 1. Create WSMan Command (Pipeline)
-	// We use the ID from the pipeline to ensure proper routing of Receive responses
 	pipelineID := strings.ToUpper(p.ID().String())
-
 	returnedID, err := b.client.Command(ctx, b.epr, pipelineID, payload)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create wsman command: %w", err)
 	}
 
-	if returnedID == "" {
-		return nil, nil, errors.New("create command returned no CommandId")
+	if !wsman.ValidCommandID(returnedID) {
+		return nil, nil, errors.New("create command returned no valid CommandId")
 	}
 
-	// 2. Register the pipeline ID → WSMan commandID mapping on the pool transport.
-	// This enables MultiplexedTransport.SendPipelineData to route PIPELINE_INPUT
-	// messages with the correct CommandId attribute in the WSMan <rsp:Stream> element.
-	b.transport.RegisterPipeline(p.ID(), returnedID)
+	// Command already sent CREATE_PIPELINE in its arguments.
+	p.SkipInvokeSend()
+	reader, release := b.bindPipeline(ctx, p.ID(), returnedID)
+	return reader, release, nil
+}
 
-	// 3. Create a per-pipeline transport for receiving
-	// Each pipeline gets its own transport with its specific commandID
-	// This allows concurrent pipelines to receive independently
-	pipelineTransport := NewWSManTransport(b.client, b.epr, returnedID)
-	pipelineTransport.SetContext(ctx)
+// AttachPipeline connects a saved command to its original PSRP pipeline ID.
+// The caller must release the reader after consuming the command's output.
+func (b *WSManBackend) AttachPipeline(ctx context.Context, id uuid.UUID, commandID string) (*WSManTransport, func(), error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if err := b.checkShell(b.epr); err != nil {
+		return nil, nil, err
+	}
+	if id == uuid.Nil || !wsman.ValidCommandID(commandID) {
+		return nil, nil, errors.New("invalid pipeline or command ID")
+	}
+	client, ok := b.client.(interface {
+		ConnectCommand(context.Context, string, string, string) error
+	})
+	if !ok {
+		return nil, nil, errors.New("WSMan client cannot attach a saved command")
+	}
+	if err := client.ConnectCommand(ctx, b.epr.ShellID(), b.epr.ResourceURI, commandID); err != nil {
+		return nil, nil, fmt.Errorf("attach saved command: %w", err)
+	}
+	reader, release := b.bindPipeline(ctx, id, commandID)
+	return reader, release, nil
+}
 
+// bindPipeline routes input and host replies through the pool while giving
+// each command its own Receive stream. The caller holds b.mu for reading.
+func (b *WSManBackend) bindPipeline(ctx context.Context, id uuid.UUID, commandID string) (*WSManTransport, func()) {
 	epr := b.epr
-	cleanup := sync.OnceFunc(func() {
-		b.transport.UnregisterPipeline(p.ID())
+	client := b.commandClient()
+	b.transport.RegisterPipeline(id, commandID)
+	reader := NewWSManTransport(client, epr, commandID)
+	reader.SetContext(ctx)
+	return reader, sync.OnceFunc(func() {
+		b.transport.UnregisterPipeline(id)
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = b.client.Signal(cleanCtx, epr, returnedID, wsman.SignalTerminate)
+		_ = client.Signal(cleanCtx, epr, commandID, wsman.SignalTerminate)
 	})
+}
 
-	// 4. Skip PSRP Invoke Send
-	// Since we sent the CreatePipeline message in the WSMan Command arguments,
-	// we must tell go-psrpcore NOT to send it again over the transport.
-	p.SkipInvokeSend()
+// Serialize writes with Disconnect and Delete, never the long-running Receive.
+type shellClient struct {
+	PoolClient
+	backend *WSManBackend
+}
 
-	return pipelineTransport, cleanup, nil
+func (b *WSManBackend) commandClient() *shellClient {
+	return &shellClient{PoolClient: b.client, backend: b}
+}
+
+func (c *shellClient) Receive(ctx context.Context, epr *wsman.EndpointReference, id string) (*wsman.ReceiveResult, error) {
+	b := c.backend
+	b.mu.RLock()
+	reader := c.PoolClient
+	if id == "" && b.receiver != nil {
+		reader = b.receiver
+	}
+	err := b.checkShell(epr)
+	b.mu.RUnlock()
+	var result *wsman.ReceiveResult
+	if err == nil {
+		result, err = reader.Receive(ctx, epr, id)
+	}
+	if id == "" {
+		// A pending poll can fail while the service acknowledges Disconnect.
+		// Wait for the pool to cancel its dispatcher before returning the
+		// late result, otherwise it could break a recoverable session.
+		b.mu.RLock()
+		detached := b.closed && !b.opened && b.epr == epr && b.receiver != nil &&
+			b.pool != nil && b.pool.State() == runspace.StateOpened
+		b.mu.RUnlock()
+		if detached && ctx.Done() != nil {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	}
+	return result, err
+}
+
+func (c *shellClient) Send(ctx context.Context, epr *wsman.EndpointReference, id, stream string, data []byte) error {
+	return c.SendMulti(ctx, epr, id, stream, [][]byte{data})
+}
+
+func (c *shellClient) SendMulti(ctx context.Context, epr *wsman.EndpointReference, id, stream string, data [][]byte) error {
+	b := c.backend
+	b.mu.RLock()
+	pool := b.pool
+	err := b.checkShell(epr)
+	if err == nil {
+		if len(data) == 1 {
+			err = c.PoolClient.Send(ctx, epr, id, stream, data[0])
+		} else {
+			err = c.PoolClient.SendMulti(ctx, epr, id, stream, data)
+		}
+	}
+	b.mu.RUnlock()
+	// Failing a pool can run user callbacks. Never hold b.mu across them.
+	if id == "" && pool != nil && wsman.IsFault(err) {
+		pool.Fail(err)
+	}
+	return err
+}
+
+func (c *shellClient) Signal(ctx context.Context, epr *wsman.EndpointReference, commandID, code string) error {
+	b := c.backend
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if err := b.checkShell(epr); err != nil {
+		return err
+	}
+	return c.PoolClient.Signal(ctx, epr, commandID, code)
+}
+
+// A server-initiated detach closes the pool transport. Remember it before
+// local pool cleanup can change Disconnected to Closed.
+func (c *shellClient) closePool(epr *wsman.EndpointReference) {
+	b := c.backend
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Core calls the shell transport's Close on disconnect. A concurrent
+	// local Close can already have advanced the pool to StateClosed.
+	if b.epr == epr {
+		b.closed = true
+	}
 }
