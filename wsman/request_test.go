@@ -241,6 +241,45 @@ func TestOperationTimerLimit(t *testing.T) {
 	}
 }
 
+func TestShellLifecycleTargets(t *testing.T) {
+	tr := transport.NewHTTPTransport()
+	c := NewClient("https://example.test/wsman", tr)
+	epr := dummyEPR()
+	epr.ResourceURI = "http://schemas.microsoft.com/powershell/Other"
+	for _, tc := range []struct {
+		action string
+		send   func(context.Context, *EndpointReference) error
+	}{
+		{ActionDisconnect, c.Disconnect},
+		{ActionDelete, c.Delete},
+	} {
+		sent := false
+		tr.Client().Transport = &MockTransport{RoundTripFunc: func(req *http.Request) (*http.Response, error) {
+			sent = true
+			defer func() { _ = req.Body.Close() }()
+			var wire struct {
+				Action   string   `xml:"Header>Action"`
+				To       string   `xml:"Header>To"`
+				Resource string   `xml:"Header>ResourceURI"`
+				Selector Selector `xml:"Header>SelectorSet>Selector"`
+			}
+			if err := xml.NewDecoder(req.Body).Decode(&wire); err != nil {
+				return nil, err
+			}
+			if wire.Action != tc.action || wire.To != epr.Address || wire.Resource != epr.ResourceURI || wire.Selector != epr.Selectors[0] {
+				t.Errorf("unexpected shell target for %s: %+v", tc.action, wire)
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}}
+		if err := tc.send(t.Context(), epr); err != nil {
+			t.Fatal(err)
+		}
+		if !sent {
+			t.Errorf("missing %s request", tc.action)
+		}
+	}
+}
+
 func TestReconnectResourceURI(t *testing.T) {
 	const custom = "http://schemas.microsoft.com/powershell/Custom.Endpoint"
 	tr := transport.NewHTTPTransport()

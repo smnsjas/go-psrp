@@ -24,6 +24,11 @@ func enumerationClient(t *testing.T, uri string, replies ...string) *Client {
 		if len(replies) == 0 {
 			t.Fatal("unexpected request after enumeration ended")
 		}
+		for _, option := range []string{"FaultTo", "RequestEPR", "RequestTotalItemsCountEstimate", "PolymorphismMode"} {
+			if strings.Contains(string(b), option) {
+				t.Errorf("unexpected enumeration option %s", option)
+			}
+		}
 		reply := replies[0]
 		replies = replies[1:]
 		if !strings.Contains(string(b), ">"+uri+"</w:ResourceURI>") {
